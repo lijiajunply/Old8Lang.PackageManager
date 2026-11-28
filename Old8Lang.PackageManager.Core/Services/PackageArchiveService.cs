@@ -11,10 +11,27 @@ namespace Old8Lang.PackageManager.Core.Services;
 /// </summary>
 public class PackageArchiveService : IPackageArchiveService
 {
+    private static readonly HashSet<string> DefaultIgnoredDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git",
+        ".vs",
+        ".idea",
+        "dist",
+        "packages",
+        "bin",
+        "obj",
+        "node_modules"
+    };
+
     /// <summary>
-    /// 包元数据文件名
+    /// 首选包元数据文件名（默认 o8package.json，同时兼容 package.json）
     /// </summary>
-    public string PackageMetadataFileName { get; set; } = "package.json";
+    public string PackageMetadataFileName { get; set; } = "o8package.json";
+
+    /// <summary>
+    /// 备用包元数据文件名
+    /// </summary>
+    public string FallbackMetadataFileName { get; set; } = "package.json";
 
     /// <summary>
     /// 包扩展名
@@ -32,24 +49,23 @@ public class PackageArchiveService : IPackageArchiveService
             throw new DirectoryNotFoundException($"Source directory not found: {sourcePath}");
         }
 
-        // 验证包结构
         var (isValid, message) = await ValidatePackageStructureAsync(sourcePath);
         if (!isValid)
         {
             throw new InvalidOperationException($"Invalid package structure: {message}");
         }
 
-        // 读取包元数据
         var package = await ReadPackageMetadataAsync(sourcePath);
         if (package == null)
         {
             throw new InvalidOperationException($"Could not read package metadata from {sourcePath}");
         }
 
-        // 确定输出路径
+        var fullSourcePath = Path.GetFullPath(sourcePath);
+
         if (string.IsNullOrEmpty(outputPath))
         {
-            var parentDir = Path.GetDirectoryName(sourcePath) ?? Directory.GetCurrentDirectory();
+            var parentDir = Path.GetDirectoryName(fullSourcePath) ?? Directory.GetCurrentDirectory();
             outputPath = Path.Combine(parentDir, $"{package.Id}.{package.Version}{PackageExtension}");
         }
         else if (!outputPath.EndsWith(PackageExtension, StringComparison.OrdinalIgnoreCase))
@@ -57,24 +73,36 @@ public class PackageArchiveService : IPackageArchiveService
             outputPath += PackageExtension;
         }
 
-        // 如果输出文件已存在，删除它
-        if (File.Exists(outputPath))
+        var fullOutputPath = Path.GetFullPath(outputPath);
+        var outputDir = Path.GetDirectoryName(fullOutputPath);
+        if (!string.IsNullOrEmpty(outputDir) && !Directory.Exists(outputDir))
         {
-            File.Delete(outputPath);
+            Directory.CreateDirectory(outputDir);
         }
 
-        // 创建 ZIP 压缩包
-        await Task.Run(() => { ZipFile.CreateFromDirectory(sourcePath, outputPath, CompressionLevel.Optimal, false); },
-            cancellationToken);
+        if (File.Exists(fullOutputPath))
+        {
+            File.Delete(fullOutputPath);
+        }
 
-        // 计算包文件大小和校验和
-        var fileInfo = new FileInfo(outputPath);
+        await Task.Run(() =>
+        {
+            using var archive = ZipFile.Open(fullOutputPath, ZipArchiveMode.Create);
+            foreach (var filePath in EnumeratePackageFiles(fullSourcePath, fullOutputPath))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var relativePath = Path.GetRelativePath(fullSourcePath, filePath).Replace('\\', '/');
+                archive.CreateEntryFromFile(filePath, relativePath, CompressionLevel.Optimal);
+            }
+        }, cancellationToken);
+
+        var fileInfo = new FileInfo(fullOutputPath);
         package.Size = fileInfo.Length;
-        package.FilePath = outputPath;
-        package.Checksum = await ComputeChecksumAsync(outputPath, cancellationToken);
+        package.FilePath = fullOutputPath;
+        package.Checksum = await ComputeChecksumAsync(fullOutputPath, cancellationToken);
         package.PublishedAt = DateTime.UtcNow;
 
-        return outputPath;
+        return fullOutputPath;
     }
 
     /// <summary>
@@ -94,7 +122,6 @@ public class PackageArchiveService : IPackageArchiveService
                 nameof(packagePath));
         }
 
-        // 如果目标文件夹已存在，清空它
         if (Directory.Exists(destinationPath))
         {
             Directory.Delete(destinationPath, true);
@@ -102,8 +129,35 @@ public class PackageArchiveService : IPackageArchiveService
 
         Directory.CreateDirectory(destinationPath);
 
-        // 解压 ZIP 文件
-        await Task.Run(() => { ZipFile.ExtractToDirectory(packagePath, destinationPath); }, cancellationToken);
+        await Task.Run(() =>
+        {
+            var fullDestDir = Path.GetFullPath(destinationPath);
+            using var archive = ZipFile.OpenRead(packagePath);
+            foreach (var entry in archive.Entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
+
+                var destFilePath = Path.GetFullPath(Path.Combine(fullDestDir, entry.FullName));
+                if (!destFilePath.StartsWith(fullDestDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                    !destFilePath.Equals(fullDestDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Unsafe entry path detected in package archive: {entry.FullName}");
+                }
+
+                var entryDir = Path.GetDirectoryName(destFilePath);
+                if (!string.IsNullOrEmpty(entryDir))
+                {
+                    Directory.CreateDirectory(entryDir);
+                }
+
+                entry.ExtractToFile(destFilePath, overwrite: true);
+            }
+        }, cancellationToken);
     }
 
     /// <summary>
@@ -116,51 +170,37 @@ public class PackageArchiveService : IPackageArchiveService
             return (false, "Source directory does not exist");
         }
 
-        // 检查 package.json 是否存在
-        var metadataPath = Path.Combine(sourcePath, PackageMetadataFileName);
-        if (!File.Exists(metadataPath))
+        var metadataPath = ResolveMetadataFilePath(sourcePath);
+        if (metadataPath == null)
         {
             return (false, $"Missing required file: {PackageMetadataFileName}");
         }
 
-        // 尝试读取和解析 package.json
         try
         {
             var json = await File.ReadAllTextAsync(metadataPath);
-            var package = JsonSerializer.Deserialize<Package>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            });
+            var package = ParsePackageMetadata(json);
 
             if (package == null)
             {
-                return (false, $"Could not parse {PackageMetadataFileName}");
+                return (false, $"Could not parse {Path.GetFileName(metadataPath)}");
             }
 
-            // 验证必需字段
             if (string.IsNullOrWhiteSpace(package.Id))
             {
-                return (false, "Package Id is required in package.json");
+                return (false, $"Package Id (or projectName) is required in {Path.GetFileName(metadataPath)}");
             }
 
             if (string.IsNullOrWhiteSpace(package.Version))
             {
-                return (false, "Package Version is required in package.json");
-            }
-
-            // 检查是否有 lib 文件夹（可选检查）
-            var libPath = Path.Combine(sourcePath, "lib");
-            if (!Directory.Exists(libPath))
-            {
-                // 警告但不失败
-                // 某些包可能只包含元数据或文档
+                return (false, $"Package Version is required in {Path.GetFileName(metadataPath)}");
             }
 
             return (true, "Package structure is valid");
         }
         catch (JsonException ex)
         {
-            return (false, $"Invalid JSON in {PackageMetadataFileName}: {ex.Message}");
+            return (false, $"Invalid JSON in {Path.GetFileName(metadataPath)}: {ex.Message}");
         }
         catch (Exception ex)
         {
@@ -173,8 +213,8 @@ public class PackageArchiveService : IPackageArchiveService
     /// </summary>
     public async Task<Package?> ReadPackageMetadataAsync(string sourcePath)
     {
-        var metadataPath = Path.Combine(sourcePath, PackageMetadataFileName);
-        if (!File.Exists(metadataPath))
+        var metadataPath = ResolveMetadataFilePath(sourcePath);
+        if (metadataPath == null)
         {
             return null;
         }
@@ -182,10 +222,7 @@ public class PackageArchiveService : IPackageArchiveService
         try
         {
             var json = await File.ReadAllTextAsync(metadataPath);
-            return JsonSerializer.Deserialize<Package>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            });
+            return ParsePackageMetadata(json);
         }
         catch
         {
@@ -194,9 +231,309 @@ public class PackageArchiveService : IPackageArchiveService
     }
 
     /// <summary>
-    /// 计算文件的 SHA256 校验和
+    /// 从 .o8pkg 压缩包流中读取包元数据（兼容 o8package.json 与 package.json）
     /// </summary>
-    private async Task<string> ComputeChecksumAsync(string filePath, CancellationToken cancellationToken)
+    public async Task<Package?> ReadPackageMetadataFromArchiveAsync(Stream archiveStream,
+        CancellationToken cancellationToken = default)
+    {
+        if (archiveStream == null || !archiveStream.CanRead)
+        {
+            return null;
+        }
+
+        var initialPosition = archiveStream.CanSeek ? archiveStream.Position : 0;
+
+        try
+        {
+            using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: true);
+            var entry = FindMetadataEntry(archive, PackageMetadataFileName)
+                        ?? FindMetadataEntry(archive, FallbackMetadataFileName);
+
+            if (entry == null)
+            {
+                return null;
+            }
+
+            await using var entryStream = entry.Open();
+            using var reader = new StreamReader(entryStream);
+            var json = await reader.ReadToEndAsync(cancellationToken);
+            return ParsePackageMetadata(json);
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (archiveStream.CanSeek)
+            {
+                archiveStream.Position = initialPosition;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 解析包元数据 JSON，同时兼容标准 Package 格式与 Old8Lang o8package.json (ProjectConfig) 格式
+    /// </summary>
+    public static Package? ParsePackageMetadata(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var id = GetStringProperty(root, "id")
+                 ?? GetStringProperty(root, "projectName")
+                 ?? GetStringProperty(root, "name")
+                 ?? string.Empty;
+
+        var version = GetStringProperty(root, "version") ?? string.Empty;
+        var description = GetStringProperty(root, "description") ?? string.Empty;
+        var author = GetStringProperty(root, "author") ?? string.Empty;
+        var checksum = GetStringProperty(root, "checksum") ?? string.Empty;
+        var filePath = GetStringProperty(root, "filePath") ?? string.Empty;
+
+        var tags = new List<string>();
+        if (TryGetPropertyIgnoreCase(root, "tags", out var tagsElement) && tagsElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in tagsElement.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var tag = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(tag))
+                    {
+                        tags.Add(tag);
+                    }
+                }
+            }
+        }
+
+        var dependencies = ParseDependencies(root);
+
+        var package = new Package
+        {
+            Id = id,
+            Version = version,
+            Description = description,
+            Author = author,
+            Tags = tags,
+            Dependencies = dependencies,
+            Checksum = checksum,
+            FilePath = filePath
+        };
+
+        if (TryGetPropertyIgnoreCase(root, "size", out var sizeElement) && sizeElement.TryGetInt64(out var size))
+        {
+            package.Size = size;
+        }
+
+        if (TryGetPropertyIgnoreCase(root, "publishedAt", out var publishedElement) &&
+            publishedElement.TryGetDateTime(out var publishedAt))
+        {
+            package.PublishedAt = publishedAt;
+        }
+
+        return package;
+    }
+
+    private static List<PackageDependency> ParseDependencies(JsonElement root)
+    {
+        var dependencies = new List<PackageDependency>();
+
+        // 1. 标准 dependencies（支持对象字典 {"pkg": "^1.0.0"} 或数组 [{packageId, versionRange, isRequired}]）
+        if (TryGetPropertyIgnoreCase(root, "dependencies", out var depsElement))
+        {
+            if (depsElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in depsElement.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+
+                    var pkgId = GetStringProperty(item, "packageId") ?? GetStringProperty(item, "id");
+                    var verRange = GetStringProperty(item, "versionRange") ?? GetStringProperty(item, "version") ?? "*";
+                    var isRequired = GetBoolProperty(item, "isRequired") ?? true;
+
+                    if (!string.IsNullOrWhiteSpace(pkgId))
+                    {
+                        dependencies.Add(new PackageDependency
+                        {
+                            PackageId = pkgId,
+                            VersionRange = verRange,
+                            IsRequired = isRequired
+                        });
+                    }
+                }
+            }
+            else if (depsElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in depsElement.EnumerateObject())
+                {
+                    var verRange = prop.Value.ValueKind == JsonValueKind.String
+                        ? prop.Value.GetString() ?? "*"
+                        : "*";
+                    dependencies.Add(new PackageDependency
+                    {
+                        PackageId = prop.Name,
+                        VersionRange = verRange,
+                        IsRequired = true
+                    });
+                }
+            }
+        }
+
+        // 2. Old8Lang o8package.json 的 references（排除 devDependency）
+        if (dependencies.Count == 0 &&
+            TryGetPropertyIgnoreCase(root, "references", out var refsElement) &&
+            refsElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in refsElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+
+                var isDev = GetBoolProperty(item, "isDevDependency") ?? false;
+                if (isDev) continue;
+
+                var pkgId = GetStringProperty(item, "packageId") ?? GetStringProperty(item, "id");
+                var verRange = GetStringProperty(item, "version") ?? GetStringProperty(item, "versionRange") ?? "*";
+
+                if (!string.IsNullOrWhiteSpace(pkgId))
+                {
+                    dependencies.Add(new PackageDependency
+                    {
+                        PackageId = pkgId,
+                        VersionRange = verRange,
+                        IsRequired = true
+                    });
+                }
+            }
+        }
+
+        return dependencies;
+    }
+
+    private string? ResolveMetadataFilePath(string sourcePath)
+    {
+        var primary = Path.Combine(sourcePath, PackageMetadataFileName);
+        if (File.Exists(primary))
+        {
+            return primary;
+        }
+
+        if (!string.Equals(PackageMetadataFileName, FallbackMetadataFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            var fallback = Path.Combine(sourcePath, FallbackMetadataFileName);
+            if (File.Exists(fallback))
+            {
+                return fallback;
+            }
+        }
+
+        return null;
+    }
+
+    private static ZipArchiveEntry? FindMetadataEntry(ZipArchive archive, string fileName)
+    {
+        // 优先匹配根目录下的元数据文件
+        var rootMatch = archive.Entries.FirstOrDefault(e =>
+            e.FullName.Equals(fileName, StringComparison.OrdinalIgnoreCase) ||
+            e.FullName.Equals($"./{fileName}", StringComparison.OrdinalIgnoreCase));
+
+        if (rootMatch != null)
+        {
+            return rootMatch;
+        }
+
+        // 回退匹配单层嵌套目录
+        return archive.Entries.FirstOrDefault(e =>
+            e.Name.Equals(fileName, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static IEnumerable<string> EnumeratePackageFiles(string sourceRoot, string excludedOutputPath)
+    {
+        foreach (var file in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
+        {
+            var fullFilePath = Path.GetFullPath(file);
+            if (fullFilePath.Equals(excludedOutputPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (fullFilePath.EndsWith(".o8pkg", StringComparison.OrdinalIgnoreCase) ||
+                fullFilePath.EndsWith(".o8pkg.sig", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var relative = Path.GetRelativePath(sourceRoot, fullFilePath);
+            var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries);
+
+            var inIgnoredDir = false;
+            for (int i = 0; i < segments.Length - 1; i++)
+            {
+                if (DefaultIgnoredDirectories.Contains(segments[i]))
+                {
+                    inIgnoredDir = true;
+                    break;
+                }
+            }
+
+            if (!inIgnoredDir)
+            {
+                yield return fullFilePath;
+            }
+        }
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
+    {
+        foreach (var prop in element.EnumerateObject())
+        {
+            if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static string? GetStringProperty(JsonElement element, string name)
+    {
+        if (TryGetPropertyIgnoreCase(element, name, out var prop) && prop.ValueKind == JsonValueKind.String)
+        {
+            return prop.GetString();
+        }
+
+        return null;
+    }
+
+    private static bool? GetBoolProperty(JsonElement element, string name)
+    {
+        if (TryGetPropertyIgnoreCase(element, name, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.True) return true;
+            if (prop.ValueKind == JsonValueKind.False) return false;
+        }
+
+        return null;
+    }
+
+    private static async Task<string> ComputeChecksumAsync(string filePath, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(filePath);
         var hash = await SHA256.HashDataAsync(stream, cancellationToken);

@@ -3,37 +3,33 @@ using Old8Lang.PackageManager.Core.Interfaces;
 namespace Old8Lang.PackageManager.Core.Services;
 
 /// <summary>
-/// 版本管理器 - 处理版本比较和语义化版本
+/// 版本管理器 - 处理版本比较和语义化版本范围
 /// </summary>
 public class VersionManager
 {
     /// <summary>
     /// 比较两个版本字符串
     /// </summary>
-    /// <returns>-1 if version1 &lt; version2, 0 if equal, 1 if version1 > version2</returns>
+    /// <returns>-1 if version1 &lt; version2, 0 if equal, 1 if version1 &gt; version2</returns>
     public int CompareVersions(string version1, string version2)
     {
         var v1 = ParseVersion(version1);
         var v2 = ParseVersion(version2);
 
-        // 比较主版本
         if (v1.Major != v2.Major)
             return v1.Major.CompareTo(v2.Major);
 
-        // 比较次版本
         if (v1.Minor != v2.Minor)
             return v1.Minor.CompareTo(v2.Minor);
 
-        // 比较修订版本
         if (v1.Patch != v2.Patch)
             return v1.Patch.CompareTo(v2.Patch);
 
-        // 比较预发布标识符
         if (v1.IsPrerelease && !v2.IsPrerelease)
-            return -1; // 预发布版本小于正式版本
+            return -1;
 
         if (!v1.IsPrerelease && v2.IsPrerelease)
-            return 1; // 正式版本大于预发布版本
+            return 1;
 
         if (v1.IsPrerelease && v2.IsPrerelease)
         {
@@ -48,38 +44,47 @@ public class VersionManager
     /// </summary>
     public bool IsVersionInRange(string version, string versionRange)
     {
-        var range = ParseVersionRange(versionRange);
+        return IsVersionInRange(version, versionRange, includePrerelease: false);
+    }
+
+    /// <summary>
+    /// 检查版本是否在指定范围内
+    /// </summary>
+    public bool IsVersionInRange(string version, string versionRange, bool includePrerelease)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return false;
+
         var targetVersion = ParseVersion(version);
+        var trimmedRange = versionRange?.Trim() ?? string.Empty;
 
-        // 检查最小版本
-        if (!string.IsNullOrEmpty(range.MinVersion))
+        if (string.IsNullOrEmpty(trimmedRange) || trimmedRange == "*" ||
+            trimmedRange.Equals("latest", StringComparison.OrdinalIgnoreCase))
         {
-            var minVersion = ParseVersion(range.MinVersion);
-            var minComparison = CompareVersions(version, range.MinVersion);
-
-            if (range.IncludeMinVersion)
-            {
-                if (minComparison < 0) return false;
-            }
-            else
-            {
-                if (minComparison <= 0) return false;
-            }
+            return includePrerelease || !targetVersion.IsPrerelease;
         }
 
-        // 检查最大版本
+        // 显式指定了预发布版本时允许匹配预发布版本
+        var rangeMentionsPrerelease = RangeMentionsPrerelease(trimmedRange);
+        if (targetVersion.IsPrerelease && !includePrerelease && !rangeMentionsPrerelease)
+        {
+            return false;
+        }
+
+        var range = ParseVersionRange(trimmedRange);
+
+        if (!string.IsNullOrEmpty(range.MinVersion))
+        {
+            var minComparison = CompareVersions(version, range.MinVersion);
+            if (range.IncludeMinVersion ? minComparison < 0 : minComparison <= 0)
+                return false;
+        }
+
         if (!string.IsNullOrEmpty(range.MaxVersion))
         {
             var maxComparison = CompareVersions(version, range.MaxVersion);
-
-            if (range.IncludeMaxVersion)
-            {
-                if (maxComparison > 0) return false;
-            }
-            else
-            {
-                if (maxComparison >= 0) return false;
-            }
+            if (range.IncludeMaxVersion ? maxComparison > 0 : maxComparison >= 0)
+                return false;
         }
 
         return true;
@@ -90,8 +95,16 @@ public class VersionManager
     /// </summary>
     public string? GetLatestVersionInRange(IEnumerable<string> versions, string versionRange)
     {
+        return GetLatestVersionInRange(versions, versionRange, includePrerelease: false);
+    }
+
+    /// <summary>
+    /// 获取范围内的最新版本
+    /// </summary>
+    public string? GetLatestVersionInRange(IEnumerable<string> versions, string versionRange, bool includePrerelease)
+    {
         return versions
-            .Where(v => IsVersionInRange(v, versionRange))
+            .Where(v => IsVersionInRange(v, versionRange, includePrerelease))
             .OrderByDescending(v => v, new VersionComparer())
             .FirstOrDefault();
     }
@@ -104,7 +117,20 @@ public class VersionManager
         if (string.IsNullOrWhiteSpace(version))
             return new SemanticVersion();
 
-        var parts = version.Split('-', 2);
+        var cleaned = version.Trim();
+        if (cleaned.StartsWith('v') || cleaned.StartsWith('V'))
+        {
+            cleaned = cleaned[1..];
+        }
+
+        // 忽略 build metadata (+...)
+        var plusIndex = cleaned.IndexOf('+');
+        if (plusIndex >= 0)
+        {
+            cleaned = cleaned[..plusIndex];
+        }
+
+        var parts = cleaned.Split('-', 2);
         var versionPart = parts[0];
         var prereleasePart = parts.Length > 1 ? parts[1] : string.Empty;
 
@@ -128,7 +154,7 @@ public class VersionManager
     }
 
     /// <summary>
-    /// 解析版本范围字符串
+    /// 解析版本范围字符串（支持 *, ^, ~, >=, &lt;=, &gt;, &lt;, x.y.*, min-max, 精确版本）
     /// </summary>
     public VersionRange ParseVersionRange(string versionRange)
     {
@@ -139,55 +165,168 @@ public class VersionManager
 
         versionRange = versionRange.Trim();
 
-        // 处理通配符版本 (例如: "1.2.*")
-        if (versionRange.EndsWith(".*"))
+        if (versionRange == "*" || versionRange.Equals("latest", StringComparison.OrdinalIgnoreCase))
         {
-            var baseVersion = versionRange[..^2];
-            range.MinVersion = baseVersion;
-            range.MaxVersion = baseVersion + ".999";
-            range.IncludeMinVersion = true;
-            range.IncludeMaxVersion = true;
+            return range;
         }
-        // 处理范围版本 (例如: "1.2.0-2.0.0")
-        else if (versionRange.Contains('-'))
+
+        // 兼容版本范围: ^1.2.3 -> >=1.2.3 <2.0.0; ^0.2.3 -> >=0.2.3 <0.3.0; ^0.0.3 -> >=0.0.3 <0.0.4
+        if (versionRange.StartsWith('^'))
         {
-            var parts = versionRange.Split('-', 2);
-            range.MinVersion = parts[0].Trim();
-            range.MaxVersion = parts[1].Trim();
+            var baseVer = ParseVersion(versionRange[1..]);
+            range.MinVersion = baseVer.ToString();
             range.IncludeMinVersion = true;
-            range.IncludeMaxVersion = true;
+            range.IncludeMaxVersion = false;
+
+            if (baseVer.Major > 0)
+            {
+                range.MaxVersion = $"{baseVer.Major + 1}.0.0";
+            }
+            else if (baseVer.Minor > 0)
+            {
+                range.MaxVersion = $"0.{baseVer.Minor + 1}.0";
+            }
+            else
+            {
+                range.MaxVersion = $"0.0.{baseVer.Patch + 1}";
+            }
+
+            return range;
         }
+
+        // 次版本兼容范围: ~1.2.3 -> >=1.2.3 <1.3.0
+        if (versionRange.StartsWith('~'))
+        {
+            var baseVer = ParseVersion(versionRange[1..]);
+            range.MinVersion = baseVer.ToString();
+            range.IncludeMinVersion = true;
+            range.MaxVersion = $"{baseVer.Major}.{baseVer.Minor + 1}.0";
+            range.IncludeMaxVersion = false;
+            return range;
+        }
+
+        // 处理通配符版本 (例如: "1.2.*" 或 "1.*")
+        if (versionRange.EndsWith(".*", StringComparison.Ordinal))
+        {
+            var baseText = versionRange[..^2];
+            var segments = baseText.Split('.');
+            if (segments.Length == 1 && int.TryParse(segments[0], out var major))
+            {
+                range.MinVersion = $"{major}.0.0";
+                range.IncludeMinVersion = true;
+                range.MaxVersion = $"{major + 1}.0.0";
+                range.IncludeMaxVersion = false;
+            }
+            else if (segments.Length >= 2 &&
+                     int.TryParse(segments[0], out major) &&
+                     int.TryParse(segments[1], out var minor))
+            {
+                range.MinVersion = $"{major}.{minor}.0";
+                range.IncludeMinVersion = true;
+                range.MaxVersion = $"{major}.{minor + 1}.0";
+                range.IncludeMaxVersion = false;
+            }
+            else
+            {
+                range.MinVersion = baseText;
+                range.MaxVersion = baseText + ".999";
+                range.IncludeMinVersion = true;
+                range.IncludeMaxVersion = true;
+            }
+
+            return range;
+        }
+
         // 处理比较版本 (例如: ">=1.2.0")
-        else if (versionRange.StartsWith(">="))
+        if (versionRange.StartsWith(">=", StringComparison.Ordinal))
         {
             range.MinVersion = versionRange[2..].Trim();
             range.IncludeMinVersion = true;
+            return range;
         }
-        else if (versionRange.StartsWith(">"))
+
+        if (versionRange.StartsWith('>') )
         {
             range.MinVersion = versionRange[1..].Trim();
             range.IncludeMinVersion = false;
+            return range;
         }
-        else if (versionRange.StartsWith("<="))
+
+        if (versionRange.StartsWith("<=", StringComparison.Ordinal))
         {
             range.MaxVersion = versionRange[2..].Trim();
             range.IncludeMaxVersion = true;
+            return range;
         }
-        else if (versionRange.StartsWith("<"))
+
+        if (versionRange.StartsWith('<'))
         {
             range.MaxVersion = versionRange[1..].Trim();
             range.IncludeMaxVersion = false;
-        }
-        // 处理精确版本
-        else
-        {
-            range.MinVersion = versionRange;
-            range.MaxVersion = versionRange;
-            range.IncludeMinVersion = true;
-            range.IncludeMaxVersion = true;
+            return range;
         }
 
+        // 处理区间范围版本 (例如: "1.2.0-2.0.0" 或 "1.2.0 - 2.0.0")，注意区分预发布版本如 "1.0.0-alpha.1"
+        if (TrySplitRangeBounds(versionRange, out var minBound, out var maxBound))
+        {
+            range.MinVersion = minBound;
+            range.MaxVersion = maxBound;
+            range.IncludeMinVersion = true;
+            range.IncludeMaxVersion = true;
+            return range;
+        }
+
+        // 处理精确版本
+        range.MinVersion = versionRange;
+        range.MaxVersion = versionRange;
+        range.IncludeMinVersion = true;
+        range.IncludeMaxVersion = true;
         return range;
+    }
+
+    private static bool TrySplitRangeBounds(string versionRange, out string minBound, out string maxBound)
+    {
+        minBound = string.Empty;
+        maxBound = string.Empty;
+
+        // 优先识别带空格的连字符 "1.0.0-alpha - 2.0.0"
+        var spacedIndex = versionRange.IndexOf(" - ", StringComparison.Ordinal);
+        if (spacedIndex > 0)
+        {
+            minBound = versionRange[..spacedIndex].Trim();
+            maxBound = versionRange[(spacedIndex + 3)..].Trim();
+            return !string.IsNullOrEmpty(minBound) && !string.IsNullOrEmpty(maxBound);
+        }
+
+        // 紧贴连字符 "1.0.0-2.0.0"：只有右侧以数字开头且含 '.' 才视为版本区间（避免误把 1.0.0-alpha.1 当区间）
+        var dashIndex = versionRange.IndexOf('-');
+        if (dashIndex > 0 && dashIndex < versionRange.Length - 1)
+        {
+            var left = versionRange[..dashIndex].Trim();
+            var right = versionRange[(dashIndex + 1)..].Trim();
+            if (right.Length > 0 && char.IsDigit(right[0]) && right.Contains('.'))
+            {
+                minBound = left;
+                maxBound = right;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool RangeMentionsPrerelease(string trimmedRange)
+    {
+        if (!trimmedRange.Contains('-'))
+            return false;
+
+        // 纯区间 "1.0.0-2.0.0" 不算提及预发布
+        if (TrySplitRangeBounds(trimmedRange, out var left, out var right))
+        {
+            return left.Contains('-') || right.Contains('-');
+        }
+
+        return true;
     }
 }
 
@@ -224,7 +363,6 @@ public class SemanticVersion
     /// <summary>
     /// 转换为字符串
     /// </summary>
-    /// <returns></returns>
     public override string ToString()
     {
         var version = $"{Major}.{Minor}.{Patch}";
@@ -245,7 +383,7 @@ public class VersionComparer : IComparer<string>
     private readonly VersionManager _versionManager;
 
     /// <summary>
-    /// 
+    /// 构造函数
     /// </summary>
     public VersionComparer()
     {
@@ -255,9 +393,6 @@ public class VersionComparer : IComparer<string>
     /// <summary>
     /// 比较版本
     /// </summary>
-    /// <param name="x"></param>
-    /// <param name="y"></param>
-    /// <returns></returns>
     public int Compare(string? x, string? y)
     {
         if (x == null && y == null) return 0;

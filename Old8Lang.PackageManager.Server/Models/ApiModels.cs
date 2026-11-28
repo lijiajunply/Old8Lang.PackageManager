@@ -80,6 +80,7 @@ public class PackageVersionInfo
 public class PackageUploadRequest
 {
     public IFormFile PackageFile { get; set; } = null!;
+    public IFormFile? SignatureFile { get; set; }
     public string Language { get; set; } = "old8lang"; // old8lang, python
     public string Author { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;

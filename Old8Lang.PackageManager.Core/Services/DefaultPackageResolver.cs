@@ -13,6 +13,7 @@ namespace Old8Lang.PackageManager.Core.Services;
 public class DefaultPackageResolver : IPackageResolver
 {
     private readonly ILogger<DefaultPackageResolver> _logger;
+    private readonly VersionManager _versionManager = new();
 
     /// <summary>
     /// 默认包依赖解析器
@@ -36,8 +37,8 @@ public class DefaultPackageResolver : IPackageResolver
         _logger.ResolvingDependencies(packageId, version);
 
         var result = new ResolveResult();
-        var resolvedPackages = new HashSet<string>();
-        var visited = new HashSet<string>();
+        var resolvedPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
@@ -82,7 +83,6 @@ public class DefaultPackageResolver : IPackageResolver
     {
         var packageKey = $"{packageId}@{version}";
 
-        // 避免循环依赖
         if (!visited.Add(packageKey))
         {
             _logger.LogDebug("Circular dependency detected for package '{PackageKey}', skipping", packageKey);
@@ -92,12 +92,9 @@ public class DefaultPackageResolver : IPackageResolver
         _logger.LogDebug("Resolving dependencies for package '{PackageId}' version '{Version}'",
             packageId, version);
 
-        // 从源中获取包信息
-        Package? package = null;
         var packageSources = sources as IPackageSource[] ?? sources.ToArray();
         var sourceErrors = new List<string>();
 
-        // 并发查询所有源的包元数据
         var metadataTasks = packageSources.Select(async source =>
         {
             try
@@ -125,11 +122,9 @@ public class DefaultPackageResolver : IPackageResolver
 
         var metadataResults = await Task.WhenAll(metadataTasks);
 
-        // 获取第一个成功的结果
         var successfulResult = metadataResults.FirstOrDefault(r => r.Package != null);
-        package = successfulResult.Package;
+        var package = successfulResult.Package;
 
-        // 收集所有错误
         sourceErrors.AddRange(metadataResults.Where(r => r.Error != null).Select(r => r.Error!));
 
         if (package == null)
@@ -142,7 +137,6 @@ public class DefaultPackageResolver : IPackageResolver
                 new Exception($"Package {packageId} version {version} not found in any source. {errorDetails}"));
         }
 
-        // 解析每个依赖
         _logger.LogDebug("Package '{PackageId}' has {DependencyCount} dependencies",
             packageId, package.Dependencies.Count);
 
@@ -152,7 +146,6 @@ public class DefaultPackageResolver : IPackageResolver
 
             if (!resolvedPackages.Contains(depKey))
             {
-                // 解析版本范围到具体版本
                 var concreteVersion =
                     await ResolveVersionToConcrete(dependency.PackageId, dependency.VersionRange, packageSources);
 
@@ -178,10 +171,8 @@ public class DefaultPackageResolver : IPackageResolver
                 _logger.LogDebug("Resolved version '{Version}' for dependency '{PackageId}' (requested: '{VersionRange}')",
                     concreteVersion, dependency.PackageId, dependency.VersionRange);
 
-                // 递归解析子依赖
                 await ResolveDependenciesRecursive(dependency.PackageId, concreteVersion, packageSources,
-                    resolvedPackages,
-                    visited, result);
+                    resolvedPackages, visited, result);
 
                 result.ResolvedDependencies.Add(new PackageDependency
                 {
@@ -203,49 +194,44 @@ public class DefaultPackageResolver : IPackageResolver
 
         var sourceList = sources.ToList();
 
-        // 并发查询所有源
         var tasks = sourceList.Select(async source =>
         {
             try
             {
-                var versions = await source.GetPackageVersionsAsync(packageId, true);
+                var versions = await source.GetPackageVersionsAsync(packageId, includePrerelease: true);
                 var versionList = versions as string[] ?? versions.ToArray();
 
                 if (!versionList.Any())
                 {
                     _logger.LogDebug("No versions found for package '{PackageId}' in source '{SourceName}'",
                         packageId, source.Name);
-                    return (Source: source.Name, Version: (string?)null);
+                    return Array.Empty<string>();
                 }
 
-                var concreteVersion = versionList.FirstOrDefault(v => IsVersionCompatible(versionRange, v));
-
-                if (concreteVersion != null)
-                {
-                    _logger.LogDebug("Resolved version '{Version}' for package '{PackageId}' from source '{SourceName}'",
-                        concreteVersion, packageId, source.Name);
-                }
-
-                return (Source: source.Name, Version: concreteVersion);
+                return versionList;
             }
             catch (PackageSourceException ex)
             {
                 _logger.LogWarning(ex, "Failed to get versions for package '{PackageId}' from source '{SourceName}'",
                     packageId, source.Name);
-                return (Source: source.Name, Version: (string?)null);
+                return Array.Empty<string>();
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Unexpected error getting versions for package '{PackageId}' from source '{SourceName}'",
                     packageId, source.Name);
-                return (Source: source.Name, Version: (string?)null);
+                return Array.Empty<string>();
             }
         });
 
-        var results = await Task.WhenAll(tasks);
+        var allVersions = (await Task.WhenAll(tasks))
+            .SelectMany(v => v)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        // 返回第一个成功解析的版本
-        var resolvedVersion = results.FirstOrDefault(r => r.Version != null).Version;
+        // 优先选择最新稳定兼容版本；如果没有则回退允许预发布版本
+        var resolvedVersion = _versionManager.GetLatestVersionInRange(allVersions, versionRange, includePrerelease: false)
+                              ?? _versionManager.GetLatestVersionInRange(allVersions, versionRange, includePrerelease: true);
 
         if (resolvedVersion == null)
         {
@@ -259,83 +245,16 @@ public class DefaultPackageResolver : IPackageResolver
     /// <summary>
     /// 判断版本是否兼容
     /// </summary>
-    /// <param name="requestedVersion"></param>
-    /// <param name="availableVersion"></param>
-    /// <returns></returns>
     public bool IsVersionCompatible(string requestedVersion, string availableVersion)
     {
-        // 简单的版本兼容性检查
-        if (requestedVersion == "*") return true;
-        if (requestedVersion == availableVersion) return true;
-
-        // 处理预发布版本
-        if (requestedVersion.EndsWith(".*"))
-        {
-            var baseVersion = requestedVersion[..^2];
-            return availableVersion.StartsWith(baseVersion);
-        }
-
-        // 处理版本范围 (例如: "1.0.0-2.0.0")
-        if (requestedVersion.Contains('-'))
-        {
-            var range = ParseVersionRange(requestedVersion);
-            return CompareVersions(availableVersion, range.MinVersion) >= 0 &&
-                   CompareVersions(availableVersion, range.MaxVersion) <= 0;
-        }
-
-        return false;
+        return _versionManager.IsVersionInRange(availableVersion, requestedVersion, includePrerelease: true);
     }
 
     /// <summary>
     /// 解析版本范围
     /// </summary>
-    /// <param name="versionRange"></param>
-    /// <returns></returns>
     public VersionRange ParseVersionRange(string versionRange)
     {
-        var range = new VersionRange();
-
-        if (versionRange == "*")
-        {
-            return range;
-        }
-
-        if (versionRange.Contains('-'))
-        {
-            var parts = versionRange.Split('-');
-            range.MinVersion = parts[0].Trim();
-            range.MaxVersion = parts[1].Trim();
-        }
-        else if (versionRange.EndsWith(".*"))
-        {
-            range.MinVersion = versionRange[..^2];
-            range.MaxVersion = range.MinVersion + ".999";
-        }
-        else
-        {
-            range.MinVersion = versionRange;
-            range.MaxVersion = versionRange;
-        }
-
-        return range;
-    }
-
-    private int CompareVersions(string version1, string version2)
-    {
-        var v1Parts = version1.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-        var v2Parts = version2.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-
-        var maxLength = Math.Max(v1Parts.Length, v2Parts.Length);
-
-        for (int i = 0; i < maxLength; i++)
-        {
-            var v1 = i < v1Parts.Length ? v1Parts[i] : 0;
-            var v2 = i < v2Parts.Length ? v2Parts[i] : 0;
-
-            if (v1 != v2)
-                return v1.CompareTo(v2);
-        }
-
-        return 0;
+        return _versionManager.ParseVersionRange(versionRange);
     }
 }

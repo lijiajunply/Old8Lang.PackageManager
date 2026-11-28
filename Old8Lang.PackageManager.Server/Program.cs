@@ -90,6 +90,35 @@ if (oidcConfig != null)
     oidcService.ConfigureOidcAuthentication(authBuilder);
 }
 
+// 配置授权策略
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("CanUpload", policy =>
+    {
+        policy.RequireAssertion(context =>
+        {
+            var apiOpts = builder.Configuration.GetSection("Api").Get<ApiOptions>() ?? new ApiOptions();
+            var allowGuestUpload = builder.Configuration.GetValue<bool>("Authentication:AllowGuestUpload");
+
+            if (context.User.Identity?.IsAuthenticated == true)
+            {
+                // API Key 认证必须具备 package:write 或 admin:all 权限
+                if (context.User.HasClaim("auth_type", "api_key"))
+                {
+                    return context.User.HasClaim("scope", "package:write") ||
+                           context.User.HasClaim("scope", "admin:all");
+                }
+
+                // 已通过 Cookie / OIDC 登录的用户
+                return true;
+            }
+
+            // 未登录且未要求 API Key 时，若配置允许访客上传或关闭了强制认证则放行
+            return !apiOpts.RequireApiKey && (!apiOpts.RequireAuthentication || allowGuestUpload);
+        });
+    });
+});
+
 // 添加存储服务（支持多种存储后端）
 builder.Services.AddStorageServices(builder.Configuration);
 
@@ -165,7 +194,14 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<PackageManagerDbContext>();
-    await context.Database.MigrateAsync();
+    if (context.Database.IsRelational())
+    {
+        await context.Database.MigrateAsync();
+    }
+    else
+    {
+        await context.Database.EnsureCreatedAsync();
+    }
 }
 
 // 配置 HTTP 请求管道
@@ -184,6 +220,11 @@ app.UseCors();
 
 // 启用语言中间件
 app.UseLanguageMiddleware();
+
+// 启用认证与授权（先 Cookie 认证，再 API Key 中间件，最后授权评估）
+app.UseAuthentication();
+app.UseMiddleware<ApiKeyAuthenticationMiddleware>();
+app.UseAuthorization();
 
 // app.UseRateLimiter();
 
@@ -209,3 +250,8 @@ app.MapGet("/health", () => Results.Ok(new
 })).WithName("HealthCheck");
 
 app.Run();
+
+/// <summary>
+/// 供集成测试 WebApplicationFactory 引用
+/// </summary>
+public partial class Program;

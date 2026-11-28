@@ -304,9 +304,7 @@ public class PackagesController(
 
     private async Task<Stream?> GetPackageFileStreamAsync(string packageId, string version)
     {
-        // 这里应该调用包存储服务获取文件流
-        // 为了简化示例，返回 null
-        return null;
+        return await packageService.GetPackageStreamAsync(packageId, version);
     }
 
     /// <summary>

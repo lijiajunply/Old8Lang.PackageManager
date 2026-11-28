@@ -37,4 +37,12 @@ public interface IPackageArchiveService
     /// <param name="sourcePath">包文件夹路径</param>
     /// <returns>包元数据</returns>
     Task<Package?> ReadPackageMetadataAsync(string sourcePath);
+
+    /// <summary>
+    /// 从 .o8pkg 压缩包流中读取包元数据
+    /// </summary>
+    /// <param name="archiveStream">.o8pkg 压缩包流</param>
+    /// <param name="cancellationToken">取消令牌</param>
+    /// <returns>包元数据</returns>
+    Task<Package?> ReadPackageMetadataFromArchiveAsync(Stream archiveStream, CancellationToken cancellationToken = default);
 }

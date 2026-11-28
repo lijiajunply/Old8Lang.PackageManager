@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Old8Lang.PackageManager.Core.Models;
+using Old8Lang.PackageManager.Core.Services;
 using Old8Lang.PackageManager.Server.Data;
 using Old8Lang.PackageManager.Server.Models;
 
@@ -11,6 +12,7 @@ namespace Old8Lang.PackageManager.Server.Services;
 public interface IPackageManagementService
 {
     Task<PackageEntity?> GetPackageAsync(string packageId, string version, string? language = null);
+    Task<Stream?> GetPackageStreamAsync(string packageId, string version);
     Task<List<PackageEntity>> GetAllVersionsAsync(string packageId);
     Task<List<PackageEntity>> SearchPackagesAsync(string searchTerm, string? language = null, int skip = 0, int take = 20);
     Task<List<PackageEntity>> GetPopularPackagesAsync(string? language = null, int take = 10);
@@ -48,6 +50,11 @@ public class PackageManagementService(
         }
         
         return await query.FirstOrDefaultAsync();
+    }
+
+    public async Task<Stream?> GetPackageStreamAsync(string packageId, string version)
+    {
+        return await storageService.GetPackageAsync(packageId, version);
     }
     
     public async Task<List<PackageEntity>> GetAllVersionsAsync(string packageId)
@@ -137,6 +144,15 @@ public class PackageManagementService(
         // 存储包文件
         var packageFilePath = await storageService.StorePackageAsync(packageInfo.Id, packageInfo.Version, packageStream, "application/octet-stream");
 
+        // 如果附带了签名文件（.o8pkg.sig），保存到包文件同目录供签名验证使用
+        if (request.SignatureFile is { Length: > 0 })
+        {
+            var signatureFilePath = packageFilePath + ".sig";
+            await using var sigInput = request.SignatureFile.OpenReadStream();
+            await using var sigOutput = new FileStream(signatureFilePath, FileMode.Create, FileAccess.Write);
+            await sigInput.CopyToAsync(sigOutput);
+        }
+
         // 验证包签名 (如果已启用)
         var signatureVerificationResult = await signatureService.VerifyPackageSignatureAsync(packageFilePath);
         if (!signatureVerificationResult.IsValid)
@@ -156,8 +172,8 @@ public class PackageManagementService(
             PackageId = packageInfo.Id,
             Version = packageInfo.Version,
             Language = request.Language.ToLowerInvariant(),
-            Description = request.Description ?? packageInfo.Description,
-            Author = request.Author ?? packageInfo.Author,
+            Description = string.IsNullOrWhiteSpace(request.Description) ? packageInfo.Description : request.Description,
+            Author = string.IsNullOrWhiteSpace(request.Author) ? packageInfo.Author : request.Author,
             License = request.License,
             ProjectUrl = request.ProjectUrl,
             Checksum = checksum,
@@ -328,25 +344,28 @@ public class PackageManagementService(
     
     private async Task<Package?> ExtractOld8LangPackageInfoAsync(Stream packageStream, string fileName)
     {
-        // 这里应该实现解压 .o8pkg 文件并读取 package.json 的逻辑
-        // 为简化示例，返回默认的包信息
-        
-        packageStream.Position = 0;
-        // Use leaveOpen: true to prevent StreamReader from closing the underlying stream
-        using var reader = new StreamReader(packageStream, leaveOpen: true);
-        var firstLine = await reader.ReadLineAsync();
-        packageStream.Position = 0;
-        
-        // 实际实现应该使用 ZIP 库解压并读取 package.json
-        return new Package
+        if (packageStream.CanSeek)
         {
-            Id = "UnknownPackage",
-            Version = "1.0.0",
-            Description = "",
-            Author = "",
-            Tags = new List<string>(),
-            Dependencies = new List<PackageDependency>()
-        };
+            packageStream.Position = 0;
+        }
+
+        var archiveService = new PackageArchiveService();
+        var package = await archiveService.ReadPackageMetadataFromArchiveAsync(packageStream);
+
+        if (packageStream.CanSeek)
+        {
+            packageStream.Position = 0;
+        }
+
+        if (package == null ||
+            string.IsNullOrWhiteSpace(package.Id) ||
+            string.IsNullOrWhiteSpace(package.Version))
+        {
+            logger.LogWarning("无法从 Old8Lang 包 {FileName} 中解析有效的 o8package.json/package.json 元数据", fileName);
+            return null;
+        }
+
+        return package;
     }
     
     private async Task<Package?> ExtractPythonPackageInfoAsync(Stream packageStream, string fileName)

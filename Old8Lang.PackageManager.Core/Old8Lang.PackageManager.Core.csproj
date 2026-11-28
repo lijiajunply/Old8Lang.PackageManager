@@ -9,7 +9,7 @@
 
     <!-- NuGet 包配置 -->
     <PackageId>Old8Lang.PackageManager.Core</PackageId>
-    <Version>1.1.2</Version>
+    <Version>1.2.0</Version>
     <Authors>Old8Lang Team</Authors>
     <Company>Old8Lang</Company>
     <Product>Old8Lang Package Manager Core</Product>

@@ -185,12 +185,19 @@ public class MultiLanguagePackageManagementServiceTests : IDisposable
     [Fact]
     public async Task UploadPackageAsync_ShouldHandleOld8LangPackageUpload()
     {
-        // Arrange
-        var packageStream = new MemoryStream(new byte[1024]);
+        // Arrange: 构造包含有效 o8package.json 的 .o8pkg ZIP 流
+        var packageStream = new MemoryStream();
+        using (var archive = new System.IO.Compression.ZipArchive(packageStream, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = archive.CreateEntry("o8package.json");
+            using var writer = new StreamWriter(entry.Open());
+            await writer.WriteAsync("""{"projectName":"test-package","version":"1.0.0","description":"Manifest Description","author":"Manifest Author"}""");
+        }
+        packageStream.Position = 0;
 
         var packageFile = new Mock<IFormFile>();
-        packageFile.Setup(f => f.FileName).Returns("test-package-1.0.0.o8pkg");
-        packageFile.Setup(f => f.Length).Returns(1024L);
+        packageFile.Setup(f => f.FileName).Returns("test-package.1.0.0.o8pkg");
+        packageFile.Setup(f => f.Length).Returns(packageStream.Length);
         packageFile.Setup(f => f.OpenReadStream()).Returns(packageStream);
 
         _mockStorageService.Setup(s => s.StorePackageAsync(
@@ -201,7 +208,7 @@ public class MultiLanguagePackageManagementServiceTests : IDisposable
                 .ReturnsAsync("test-checksum");
 
         _mockStorageService.Setup(s => s.GetPackageSizeAsync(It.IsAny<string>(), It.IsAny<string>()))
-                .ReturnsAsync(1024L);
+                .ReturnsAsync(packageStream.Length);
 
         _mockSignatureService.Setup(s => s.VerifyPackageSignatureAsync(It.IsAny<string>()))
                 .ReturnsAsync(SignatureVerificationResult.Failure("Not signed"));
@@ -222,7 +229,8 @@ public class MultiLanguagePackageManagementServiceTests : IDisposable
 
         // Assert
         result.Should().NotBeNull();
-        result.PackageId.Should().Be("UnknownPackage"); // From mock parser
+        result.PackageId.Should().Be("test-package");
+        result.Version.Should().Be("1.0.0");
         result.Language.Should().Be("old8lang");
     }
 

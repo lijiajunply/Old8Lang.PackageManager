@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Old8Lang.PackageManager.Server.Configuration;
 using Old8Lang.PackageManager.Server.Services;
 
@@ -10,7 +11,45 @@ public class ApiKeyAuthenticationMiddleware(RequestDelegate next, ApiOptions api
 {
     public async Task InvokeAsync(HttpContext context, IApiKeyService apiKeyService)
     {
-        // 如果不需要 API 密钥验证，直接继续
+        // 无论 RequireApiKey 是否开启，只要请求携带了 API Key，就尝试验证并建立用户身份，
+        // 让后续的 [Authorize(Policy = "CanUpload")] 能识别 API Key 权限。
+        var apiKey = GetApiKeyFromRequest(context);
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            var keyEntity = await apiKeyService.ValidateApiKeyAsync(apiKey);
+            if (keyEntity == null)
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    success = false,
+                    message = "无效的 API 密钥",
+                    errorCode = "INVALID_API_KEY",
+                    timestamp = DateTime.UtcNow
+                });
+                return;
+            }
+
+            if (apiOptions.RequireApiKey && !HasRequiredPermission(context, keyEntity.Scopes))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    success = false,
+                    message = "权限不足",
+                    errorCode = "INSUFFICIENT_PERMISSIONS",
+                    timestamp = DateTime.UtcNow
+                });
+                return;
+            }
+
+            context.Items["ApiKey"] = keyEntity;
+            context.User = CreateClaimsPrincipal(keyEntity);
+            await next(context);
+            return;
+        }
+
+        // 如果不强制要求 API 密钥验证，直接继续
         if (!apiOptions.RequireApiKey)
         {
             await next(context);
@@ -27,80 +66,58 @@ public class ApiKeyAuthenticationMiddleware(RequestDelegate next, ApiOptions api
             return;
         }
 
-        // 检查 HTTP 方法（GET 请求通常不需要密钥）
+        // GET 请求允许匿名读取
         if (context.Request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase))
         {
             await next(context);
             return;
         }
 
-        // 获取 API 密钥
-        var apiKey = GetApiKeyFromRequest(context);
-
-        if (string.IsNullOrEmpty(apiKey))
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await context.Response.WriteAsJsonAsync(new
         {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                success = false,
-                message = "需要 API 密钥",
-                errorCode = "API_KEY_REQUIRED",
-                timestamp = DateTime.UtcNow
-            });
-            return;
-        }
-
-        // 验证 API 密钥
-        var keyEntity = await apiKeyService.ValidateApiKeyAsync(apiKey);
-        if (keyEntity == null)
-        {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                success = false,
-                message = "无效的 API 密钥",
-                errorCode = "INVALID_API_KEY",
-                timestamp = DateTime.UtcNow
-            });
-            return;
-        }
-
-        // 检查权限
-        if (!HasRequiredPermission(context, keyEntity.Scopes))
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                success = false,
-                message = "权限不足",
-                errorCode = "INSUFFICIENT_PERMISSIONS",
-                timestamp = DateTime.UtcNow
-            });
-            return;
-        }
-
-        // 将 API 密钥信息存储在 HttpContext 中
-        context.Items["ApiKey"] = keyEntity;
-
-        await next(context);
+            success = false,
+            message = "需要 API 密钥",
+            errorCode = "API_KEY_REQUIRED",
+            timestamp = DateTime.UtcNow
+        });
     }
 
-    private string? GetApiKeyFromRequest(HttpContext context)
+    private static ClaimsPrincipal CreateClaimsPrincipal(Models.ApiKeyEntity keyEntity)
     {
-        // 从 Authorization header 获取
-        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
-        if (!string.IsNullOrEmpty(authHeader) && authHeader.StartsWith("Bearer "))
+        var claims = new List<Claim>
         {
-            return authHeader["Bearer ".Length..];
+            new(ClaimTypes.Name, keyEntity.Name),
+            new("auth_type", "api_key"),
+            new("api_key_id", keyEntity.Id.ToString())
+        };
+
+        var scopes = keyEntity.Scopes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var scope in scopes)
+        {
+            claims.Add(new Claim("scope", scope));
+            if (scope.Equals("admin:all", StringComparison.OrdinalIgnoreCase))
+            {
+                claims.Add(new Claim(ClaimTypes.Role, "Admin"));
+            }
         }
 
-        // 从查询参数获取
+        return new ClaimsPrincipal(new ClaimsIdentity(claims, "ApiKey"));
+    }
+
+    private static string? GetApiKeyFromRequest(HttpContext context)
+    {
+        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
+        if (!string.IsNullOrEmpty(authHeader) && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            return authHeader["Bearer ".Length..].Trim();
+        }
+
         if (context.Request.Query.TryGetValue("api_key", out var apiKey))
         {
             return apiKey.FirstOrDefault();
         }
 
-        // 从 x-api-key header 获取
         if (context.Request.Headers.TryGetValue("X-API-Key", out var headerKey))
         {
             return headerKey.FirstOrDefault();
@@ -109,7 +126,7 @@ public class ApiKeyAuthenticationMiddleware(RequestDelegate next, ApiOptions api
         return null;
     }
 
-    private bool HasRequiredPermission(HttpContext context, string scopes)
+    private static bool HasRequiredPermission(HttpContext context, string scopes)
     {
         var requiredScope = GetRequiredScope(context);
         if (string.IsNullOrEmpty(requiredScope))
@@ -119,12 +136,12 @@ public class ApiKeyAuthenticationMiddleware(RequestDelegate next, ApiOptions api
 
         var availableScopes = scopes.Split(',', StringSplitOptions.RemoveEmptyEntries)
             .Select(s => s.Trim())
-            .ToHashSet();
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        return availableScopes.Contains(requiredScope);
+        return availableScopes.Contains("admin:all") || availableScopes.Contains(requiredScope);
     }
 
-    private string? GetRequiredScope(HttpContext context)
+    private static string? GetRequiredScope(HttpContext context)
     {
         var path = context.Request.Path.Value?.ToLowerInvariant();
         var method = context.Request.Method.ToUpperInvariant();

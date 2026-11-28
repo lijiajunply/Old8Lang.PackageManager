@@ -61,6 +61,11 @@ public class ApiOptions
     /// 是否启用 API 密钥验证
     /// </summary>
     public bool RequireApiKey { get; set; } = true;
+
+    /// <summary>
+    /// 是否要求上传等写操作必须经过身份认证（Cookie 或 API 密钥）
+    /// </summary>
+    public bool RequireAuthentication { get; set; } = true;
     
     /// <summary>
     /// 速率限制 (每分钟请求数)

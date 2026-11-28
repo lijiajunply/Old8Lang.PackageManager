@@ -6,17 +6,20 @@ using Old8Lang.PackageManager.Core.Resilience;
 using Polly;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 namespace Old8Lang.PackageManager.Core.Services;
 
 /// <summary>
-/// 远程包源 - 通过 HTTP API 从远程服务器获取包
+/// 远程包源 - 通过 Old8Lang.PackageManager.Server HTTP v3 API 读写包
 /// </summary>
-public class RemotePackageSource : IPackageSource, IDisposable
+public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDisposable
 {
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
     private readonly string _baseUrl;
+    private readonly string? _language;
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly ILogger<RemotePackageSource> _logger;
     private readonly ResiliencePipeline _httpRetryPipeline;
@@ -28,7 +31,7 @@ public class RemotePackageSource : IPackageSource, IDisposable
     public string Name { get; }
 
     /// <summary>
-    /// 包源地址
+    /// 规范化后的远程服务器根地址（不含末尾 /v3）
     /// </summary>
     public string Source { get; }
 
@@ -41,8 +44,8 @@ public class RemotePackageSource : IPackageSource, IDisposable
     /// 远程包源
     /// </summary>
     /// <param name="name">包源名称</param>
-    /// <param name="source">远程服务器地址</param>
-    /// <param name="apiKey">可选的API密钥</param>
+    /// <param name="source">远程服务器地址（自动规范化末尾 / 与 /v3）</param>
+    /// <param name="apiKey">可选的 API 密钥</param>
     /// <param name="timeout">请求超时时间（秒）</param>
     /// <param name="logger">日志记录器（可选）</param>
     /// <param name="retryOptions">重试选项（可选）</param>
@@ -53,29 +56,64 @@ public class RemotePackageSource : IPackageSource, IDisposable
         int timeout = 30,
         ILogger<RemotePackageSource>? logger = null,
         ResiliencePolicies.HttpRetryOptions? retryOptions = null)
+        : this(name, source, apiKey, timeout, language: "old8lang", httpClient: null, logger, retryOptions)
+    {
+    }
+
+    /// <summary>
+    /// 远程包源（支持指定语言过滤与外部 HttpClient 注入）
+    /// </summary>
+    /// <param name="name">包源名称</param>
+    /// <param name="source">远程服务器地址</param>
+    /// <param name="apiKey">可选的 API 密钥</param>
+    /// <param name="timeout">请求超时时间（秒）</param>
+    /// <param name="language">语言过滤（默认 old8lang，传 null 表示不限）</param>
+    /// <param name="httpClient">可选的自定义 HttpClient（用于测试或工厂复用）</param>
+    /// <param name="logger">日志记录器（可选）</param>
+    /// <param name="retryOptions">重试选项（可选）</param>
+    public RemotePackageSource(
+        string name,
+        string source,
+        string? apiKey,
+        int timeout,
+        string? language,
+        HttpClient? httpClient,
+        ILogger<RemotePackageSource>? logger = null,
+        ResiliencePolicies.HttpRetryOptions? retryOptions = null)
     {
         Name = name;
-        Source = source.TrimEnd('/');
+        Source = NormalizeBaseUrl(source);
         _baseUrl = Source;
+        _language = string.IsNullOrWhiteSpace(language) ? null : language.Trim().ToLowerInvariant();
         _logger = logger ?? NullLogger<RemotePackageSource>.Instance;
 
-        // 初始化弹性策略
         _httpRetryPipeline = ResiliencePolicies.CreateHttpRetryPipeline(retryOptions, _logger);
         _downloadPipeline = ResiliencePolicies.CreateDownloadPipeline(_logger);
 
-        _httpClient = new HttpClient
+        if (httpClient != null)
         {
-            Timeout = TimeSpan.FromSeconds(timeout)
-        };
+            _httpClient = httpClient;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _httpClient = new HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(timeout)
+            };
+            _ownsHttpClient = true;
+        }
 
-        // 设置默认请求头
         if (!string.IsNullOrEmpty(apiKey))
         {
             _httpClient.DefaultRequestHeaders.Authorization =
-                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+                new AuthenticationHeaderValue("Bearer", apiKey);
         }
 
-        _httpClient.DefaultRequestHeaders.Add("User-Agent", "Old8Lang.PackageManager/1.0.0");
+        if (!_httpClient.DefaultRequestHeaders.UserAgent.Any())
+        {
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Old8Lang.PackageManager/1.2.0");
+        }
 
         _jsonOptions = new JsonSerializerOptions
         {
@@ -85,18 +123,39 @@ public class RemotePackageSource : IPackageSource, IDisposable
     }
 
     /// <summary>
+    /// 规范化远程包源基地址：移除末尾斜杠以及重复的 /v3 后缀
+    /// </summary>
+    public static string NormalizeBaseUrl(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return string.Empty;
+        }
+
+        var normalized = source.Trim().TrimEnd('/');
+        if (normalized.EndsWith("/v3", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized[..^3].TrimEnd('/');
+        }
+
+        return normalized;
+    }
+
+    /// <summary>
     /// 搜索包
     /// </summary>
-    /// <param name="searchTerm">搜索关键词</param>
-    /// <param name="includePrerelease">是否包含预发布版本</param>
-    /// <returns>匹配的包列表</returns>
     public async Task<IEnumerable<Package>> SearchPackagesAsync(string searchTerm, bool includePrerelease = false)
     {
         _logger.SearchingPackages(Name, searchTerm);
 
         try
         {
-            var url = $"{_baseUrl}/v3/search?q={Uri.EscapeDataString(searchTerm)}&prerelease={includePrerelease}";
+            var url = $"{_baseUrl}/v3/search?q={Uri.EscapeDataString(searchTerm ?? string.Empty)}&prerelease={includePrerelease.ToString().ToLowerInvariant()}";
+            if (!string.IsNullOrEmpty(_language))
+            {
+                url += $"&language={Uri.EscapeDataString(_language)}";
+            }
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
                 await _httpClient.GetAsync(url, ct));
 
@@ -148,7 +207,7 @@ public class RemotePackageSource : IPackageSource, IDisposable
         }
         catch (Exception ex) when (ex is not PackageManagerException)
         {
-            _logger.SearchFailed(Name, searchTerm, ex);
+            _logger.SearchFailed(Name, searchTerm ?? string.Empty, ex);
             throw new PackageSourceException(
                 $"Unexpected error occurred while searching packages in source '{Name}'",
                 ex, Name, _baseUrl);
@@ -158,9 +217,6 @@ public class RemotePackageSource : IPackageSource, IDisposable
     /// <summary>
     /// 获取包的可用版本
     /// </summary>
-    /// <param name="packageId">包ID</param>
-    /// <param name="includePrerelease">是否包含预发布版本</param>
-    /// <returns>版本列表</returns>
     public async Task<IEnumerable<string>> GetPackageVersionsAsync(string packageId, bool includePrerelease = false)
     {
         _logger.LogInformation("Fetching versions for package '{PackageId}' from source '{SourceName}'",
@@ -169,6 +225,11 @@ public class RemotePackageSource : IPackageSource, IDisposable
         try
         {
             var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}";
+            if (!string.IsNullOrEmpty(_language))
+            {
+                url += $"?language={Uri.EscapeDataString(_language)}";
+            }
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
                 await _httpClient.GetAsync(url, ct));
 
@@ -192,8 +253,14 @@ public class RemotePackageSource : IPackageSource, IDisposable
             var jsonContent = await response.Content.ReadAsStringAsync();
             var packageResponse = JsonSerializer.Deserialize<PackageDetailResponse>(jsonContent, _jsonOptions);
 
-            if (packageResponse?.Versions == null)
+            if (packageResponse?.Versions == null || packageResponse.Versions.Count == 0)
             {
+                if (!string.IsNullOrWhiteSpace(packageResponse?.Version) &&
+                    (includePrerelease || !packageResponse.IsPrerelease))
+                {
+                    return [packageResponse.Version];
+                }
+
                 _logger.LogWarning("Version response is null or has no versions for package '{PackageId}' in source '{SourceName}'",
                     packageId, Name);
                 return [];
@@ -243,11 +310,6 @@ public class RemotePackageSource : IPackageSource, IDisposable
     /// <summary>
     /// 下载包
     /// </summary>
-    /// <param name="packageId">包ID</param>
-    /// <param name="version">包版本</param>
-    /// <returns>包文件流</returns>
-    /// <exception cref="PackageNotFoundException">包不存在时抛出</exception>
-    /// <exception cref="PackageSourceNetworkException">网络请求失败时抛出</exception>
     public async Task<Stream> DownloadPackageAsync(string packageId, string version)
     {
         _logger.DownloadingPackage(Name, packageId, version);
@@ -318,9 +380,6 @@ public class RemotePackageSource : IPackageSource, IDisposable
     /// <summary>
     /// 获取包元数据
     /// </summary>
-    /// <param name="packageId">包ID</param>
-    /// <param name="version">包版本</param>
-    /// <returns>包元数据</returns>
     public async Task<Package?> GetPackageMetadataAsync(string packageId, string version)
     {
         _logger.LogDebug("Fetching metadata for package '{PackageId}' version '{Version}' from source '{SourceName}'",
@@ -329,6 +388,11 @@ public class RemotePackageSource : IPackageSource, IDisposable
         try
         {
             var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}?version={Uri.EscapeDataString(version)}";
+            if (!string.IsNullOrEmpty(_language))
+            {
+                url += $"&language={Uri.EscapeDataString(_language)}";
+            }
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
                 await _httpClient.GetAsync(url, ct));
 
@@ -390,9 +454,136 @@ public class RemotePackageSource : IPackageSource, IDisposable
     }
 
     /// <summary>
+    /// 上传并发布 .o8pkg 包文件到远程服务器（POST /v3/package）
+    /// </summary>
+    public async Task<PackagePublishResult> PublishPackageAsync(
+        string packageFilePath,
+        PackagePublishOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(packageFilePath))
+        {
+            throw new FileNotFoundException($"Package file not found: {packageFilePath}", packageFilePath);
+        }
+
+        options ??= new PackagePublishOptions();
+        var url = $"{_baseUrl}/v3/package";
+
+        using var formData = new MultipartFormDataContent();
+
+        await using var packageStream = File.OpenRead(packageFilePath);
+        var packageContent = new StreamContent(packageStream);
+        packageContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        formData.Add(packageContent, "PackageFile", Path.GetFileName(packageFilePath));
+
+        FileStream? signatureStream = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(options.SignatureFilePath) && File.Exists(options.SignatureFilePath))
+            {
+                signatureStream = File.OpenRead(options.SignatureFilePath);
+                var sigContent = new StreamContent(signatureStream);
+                sigContent.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                formData.Add(sigContent, "SignatureFile", Path.GetFileName(options.SignatureFilePath));
+            }
+
+            formData.Add(new StringContent(options.Language ?? _language ?? "old8lang"), "Language");
+
+            if (!string.IsNullOrWhiteSpace(options.Author))
+                formData.Add(new StringContent(options.Author), "Author");
+
+            if (!string.IsNullOrWhiteSpace(options.Description))
+                formData.Add(new StringContent(options.Description), "Description");
+
+            if (!string.IsNullOrWhiteSpace(options.License))
+                formData.Add(new StringContent(options.License), "License");
+
+            if (!string.IsNullOrWhiteSpace(options.ProjectUrl))
+                formData.Add(new StringContent(options.ProjectUrl), "ProjectUrl");
+
+            formData.Add(new StringContent(options.IsPrerelease.ToString().ToLowerInvariant()), "IsPrerelease");
+
+            if (options.Tags is { Count: > 0 })
+            {
+                foreach (var tag in options.Tags)
+                {
+                    if (!string.IsNullOrWhiteSpace(tag))
+                    {
+                        formData.Add(new StringContent(tag), "Tags");
+                    }
+                }
+            }
+
+            var response = await _httpClient.PostAsync(url, formData, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorMessage = ExtractErrorMessage(body) ?? $"Upload failed with status code {(int)response.StatusCode}";
+                return new PackagePublishResult
+                {
+                    Success = false,
+                    StatusCode = (int)response.StatusCode,
+                    Message = errorMessage
+                };
+            }
+
+            var detail = JsonSerializer.Deserialize<PackageDetailResponse>(body, _jsonOptions);
+            return new PackagePublishResult
+            {
+                Success = true,
+                StatusCode = (int)response.StatusCode,
+                PackageId = detail?.PackageId ?? string.Empty,
+                Version = detail?.Version ?? string.Empty,
+                Checksum = detail?.Checksum ?? string.Empty,
+                Message = detail != null
+                    ? $"Published {detail.PackageId}@{detail.Version} successfully."
+                    : "Package published successfully."
+            };
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.NetworkError(Name, ex);
+            throw new PackageSourceNetworkException(
+                $"Network error occurred while publishing package to source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+        finally
+        {
+            if (signatureStream != null)
+            {
+                await signatureStream.DisposeAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 从远程服务器删除指定版本的包（DELETE /v3/package/{id}/{version}）
+    /// </summary>
+    public async Task<bool> DeletePackageAsync(
+        string packageId,
+        string version,
+        CancellationToken cancellationToken = default)
+    {
+        var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}/{Uri.EscapeDataString(version)}";
+
+        try
+        {
+            var response = await _httpClient.DeleteAsync(url, cancellationToken);
+            return response.IsSuccessStatusCode;
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.NetworkError(Name, ex);
+            throw new PackageSourceNetworkException(
+                $"Network error occurred while deleting package '{packageId}@{version}' from source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+    }
+
+    /// <summary>
     /// 测试连接
     /// </summary>
-    /// <returns>是否连接成功</returns>
     public async Task<bool> TestConnectionAsync()
     {
         try
@@ -436,14 +627,42 @@ public class RemotePackageSource : IPackageSource, IDisposable
     /// </summary>
     public void Dispose()
     {
-        _httpClient.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
     }
 
     #region 私有方法
 
-    /// <summary>
-    /// 将搜索结果转换为包模型
-    /// </summary>
+    private static string? ExtractErrorMessage(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (prop.Name.Equals("message", StringComparison.OrdinalIgnoreCase) &&
+                        prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        return prop.Value.GetString();
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 非 JSON 错误体直接返回原文
+        }
+
+        return body.Length > 300 ? body[..300] : body;
+    }
+
     private static Package? ToPackage(PackageSearchResult? result)
     {
         if (result == null) return null;
@@ -456,16 +675,13 @@ public class RemotePackageSource : IPackageSource, IDisposable
             Author = result.Author,
             Tags = result.Tags,
             PublishedAt = result.PublishedAt,
-            Size = 0, // 搜索结果中不包含大小信息
-            Checksum = string.Empty, // 搜索结果中不包含校验和
+            Size = 0,
+            Checksum = string.Empty,
             FilePath = string.Empty,
             Dependencies = new List<PackageDependency>()
         };
     }
 
-    /// <summary>
-    /// 将详细响应转换为包模型
-    /// </summary>
     private static Package? ToPackage(PackageDetailResponse? response)
     {
         if (response == null) return null;
@@ -575,58 +791,94 @@ public class PackageDetailResponse
     /// </summary>
     public string PackageId { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包版本
+    /// </summary>
     public string Version { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包语言
+    /// </summary>
     public string Language { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包描述
+    /// </summary>
     public string Description { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包作者
+    /// </summary>
     public string Author { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包许可证
+    /// </summary>
     public string License { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包项目网址
+    /// </summary>
     public string ProjectUrl { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包标签
+    /// </summary>
     public List<string> Tags { get; set; } = [];
 
+    /// <summary>
     /// 包依赖项
+    /// </summary>
     public List<PackageDependency> Dependencies { get; set; } = [];
 
+    /// <summary>
     /// 包外部依赖项
+    /// </summary>
     public List<ExternalDependencyInfo> ExternalDependencies { get; set; } = [];
 
+    /// <summary>
     /// 包语言元数据
+    /// </summary>
     public Dictionary<string, string> LanguageMetadata { get; set; } = new();
 
+    /// <summary>
     /// 包发布时间
+    /// </summary>
     public DateTime PublishedAt { get; set; }
 
+    /// <summary>
     /// 包更新时间
+    /// </summary>
     public DateTime UpdatedAt { get; set; }
 
+    /// <summary>
     /// 包下载计数
+    /// </summary>
     public long DownloadCount { get; set; }
 
+    /// <summary>
     /// 包大小
+    /// </summary>
     public long Size { get; set; }
 
+    /// <summary>
     /// 包校验和
+    /// </summary>
     public string Checksum { get; set; } = string.Empty;
 
+    /// <summary>
     /// 包是否已列出
+    /// </summary>
     public bool IsListed { get; set; }
 
+    /// <summary>
     /// 包是否为预发布版本
+    /// </summary>
     public bool IsPrerelease { get; set; }
 
+    /// <summary>
     /// 包版本信息
+    /// </summary>
     public List<PackageVersionInfo> Versions { get; set; } = [];
 }
 
