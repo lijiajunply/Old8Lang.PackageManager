@@ -12,6 +12,7 @@ public class PackageSearchResult
     public string PackageId { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public string Language { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public string Description { get; set; } = string.Empty;
     public string Author { get; set; } = string.Empty;
     public List<string> Tags { get; set; } = new();
@@ -40,6 +41,7 @@ public class PackageDetailResponse
     public string PackageId { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public string Language { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public string Description { get; set; } = string.Empty;
     public string Author { get; set; } = string.Empty;
     public string License { get; set; } = string.Empty;
@@ -55,6 +57,9 @@ public class PackageDetailResponse
     public string Checksum { get; set; } = string.Empty;
     public bool IsListed { get; set; }
     public bool IsPrerelease { get; set; }
+    public bool IsSigned { get; set; }
+    public string? SignedBy { get; set; }
+    public DateTimeOffset? SignedAt { get; set; }
     public List<PackageVersionInfo> Versions { get; set; } = new();
     public PackageQualityScore? QualityScore { get; set; }
 }
@@ -66,6 +71,7 @@ public class PackageDetailResponse
 public class PackageVersionInfo
 {
     public string Version { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public DateTime PublishedAt { get; set; }
     public long DownloadCount { get; set; }
     public bool IsPrerelease { get; set; }
@@ -82,6 +88,7 @@ public class PackageUploadRequest
     public IFormFile PackageFile { get; set; } = null!;
     public IFormFile? SignatureFile { get; set; }
     public string Language { get; set; } = "old8lang"; // old8lang, python
+    public string? PackageType { get; set; } // library, template（不指定时由归档自动推断）
     public string Author { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     public List<string> Tags { get; set; } = new();
@@ -185,6 +192,7 @@ public class DependencyTreeNode
     public string PackageId { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public string Language { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public string VersionRange { get; set; } = string.Empty;
     public bool IsResolved { get; set; }
     public bool IsCircular { get; set; }
@@ -202,6 +210,7 @@ public class DependencyTreeResponse
     public string PackageId { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public string Language { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public int TotalDependencies { get; set; }
     public int MaxDepth { get; set; }
     public bool HasCircularDependencies { get; set; }
@@ -219,6 +228,7 @@ public class DependencyGraphNode
     public string PackageId { get; set; } = string.Empty;
     public string Version { get; set; } = string.Empty;
     public string Language { get; set; } = string.Empty;
+    public string PackageType { get; set; } = PackageTypes.Library;
     public string Label { get; set; } = string.Empty;
     public int Level { get; set; }
     public bool IsRoot { get; set; }

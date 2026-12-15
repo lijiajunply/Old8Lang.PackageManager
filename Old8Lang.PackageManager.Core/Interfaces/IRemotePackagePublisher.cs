@@ -41,6 +41,11 @@ public class PackagePublishOptions
     public string Language { get; set; } = "old8lang";
 
     /// <summary>
+    /// 包类型（library 或 template，默认不指定时由服务端按归档内容自动推断）
+    /// </summary>
+    public string? PackageType { get; set; }
+
+    /// <summary>
     /// 作者信息（可选，覆盖包内元数据）
     /// </summary>
     public string? Author { get; set; }
@@ -95,6 +100,11 @@ public class PackagePublishResult
     /// 包版本
     /// </summary>
     public string Version { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 包类型（library 或 template）
+    /// </summary>
+    public string PackageType { get; set; } = Models.PackageTypes.Library;
 
     /// <summary>
     /// 校验和

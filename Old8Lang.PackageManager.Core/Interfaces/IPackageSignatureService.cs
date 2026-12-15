@@ -25,6 +25,20 @@ public interface IPackageSignatureService
     Task<bool> VerifySignatureAsync(string packagePath, PackageSignature signature);
 
     /// <summary>
+    /// 验证包签名并核验发布者信任（支持预配受信任证书指纹列表与可选系统证书链校验；不以包自带证书本身作为信任依据）
+    /// </summary>
+    /// <param name="packagePath">包文件路径</param>
+    /// <param name="signature">签名信息</param>
+    /// <param name="trustedThumbprints">受信任的发布者证书指纹列表（支持 SHA-256 或 SHA-1 指纹，忽略大小写与分隔符）</param>
+    /// <param name="allowCertificateChainTrust">是否允许通过操作系统受信任根证书链校验</param>
+    /// <returns>包含签名有效性与发布者信任状态的详细结果</returns>
+    Task<SignatureVerificationResult> VerifySignatureWithTrustAsync(
+        string packagePath,
+        PackageSignature signature,
+        IReadOnlyCollection<string>? trustedThumbprints,
+        bool allowCertificateChainTrust = false);
+
+    /// <summary>
     /// 从文件读取签名
     /// </summary>
     /// <param name="signatureFilePath">签名文件路径</param>

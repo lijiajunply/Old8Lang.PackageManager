@@ -131,10 +131,11 @@ public class ApiKeyService(PackageManagerDbContext dbContext, ApiOptions apiOpti
 /// </summary>
 public interface IPackageSearchService
 {
-    Task<PackageSearchResponse> SearchAsync(string query, string? language = null, int skip = 0, int take = 20);
-    Task<PackageSearchResponse> GetPopularAsync(string? language = null, int take = 20);
+    Task<PackageSearchResponse> SearchAsync(string query, string? language = null, int skip = 0, int take = 20, string? packageType = null);
+    Task<PackageSearchResponse> GetPopularAsync(string? language = null, int take = 20, string? packageType = null);
     Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string version, string? language = null);
     Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string? language = null);
+    Task<PackageDetailResponse?> GetPackageDetailsByTypeAsync(string packageId, string? version, string? language, string? packageType);
 }
 
 /// <summary>
@@ -151,10 +152,10 @@ public class PackageSearchService : IPackageSearchService
         _apiOptions = apiOptions;
     }
     
-    public async Task<PackageSearchResponse> SearchAsync(string query, string? language = null, int skip = 0, int take = 20)
+    public async Task<PackageSearchResponse> SearchAsync(string query, string? language = null, int skip = 0, int take = 20, string? packageType = null)
     {
-        var packages = await _packageService.SearchPackagesAsync(query, language, skip, take);
-        var totalHits = await GetTotalHitsAsync(query, language);
+        var packages = await _packageService.SearchPackagesAsync(query, language, skip, take, packageType);
+        var totalHits = await GetTotalHitsAsync(query, language, packageType);
         
         return new PackageSearchResponse
         {
@@ -163,9 +164,9 @@ public class PackageSearchService : IPackageSearchService
         };
     }
     
-    public async Task<PackageSearchResponse> GetPopularAsync(string? language = null, int take = 20)
+    public async Task<PackageSearchResponse> GetPopularAsync(string? language = null, int take = 20, string? packageType = null)
     {
-        var packages = await _packageService.GetPopularPackagesAsync(language, take);
+        var packages = await _packageService.GetPopularPackagesAsync(language, take, packageType);
         
         return new PackageSearchResponse
         {
@@ -174,20 +175,25 @@ public class PackageSearchService : IPackageSearchService
         };
     }
     
-    public async Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string version, string? language = null)
+    public Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string version, string? language = null) =>
+        GetPackageDetailsByTypeAsync(packageId, version, language, packageType: null);
+
+    public Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string? language = null) =>
+        GetPackageDetailsByTypeAsync(packageId, version: null, language, packageType: null);
+
+    public async Task<PackageDetailResponse?> GetPackageDetailsByTypeAsync(
+        string packageId,
+        string? version,
+        string? language,
+        string? packageType)
     {
-        var package = await _packageService.GetPackageAsync(packageId, version, language);
-        if (package == null)
+        if (!string.IsNullOrEmpty(version))
         {
-            return null;
+            var package = await _packageService.GetPackageAsync(packageId, version, language, packageType);
+            return package == null ? null : MapToDetailResponse(package);
         }
-        
-        return MapToDetailResponse(package);
-    }
-    
-    public async Task<PackageDetailResponse?> GetPackageDetailsAsync(string packageId, string? language = null)
-    {
-        var versions = await _packageService.GetAllVersionsAsync(packageId);
+
+        var versions = await _packageService.GetAllVersionsAsync(packageId, packageType);
         if (!versions.Any())
         {
             return null;
@@ -210,6 +216,7 @@ public class PackageSearchService : IPackageSearchService
         detailResponse.Versions = filteredVersions.Select(v => new PackageVersionInfo
         {
             Version = v.Version,
+            PackageType = PackageTypes.Normalize(v.PackageType),
             PublishedAt = v.PublishedAt,
             DownloadCount = v.DownloadCount,
             IsPrerelease = v.IsPrerelease,
@@ -220,10 +227,10 @@ public class PackageSearchService : IPackageSearchService
         return detailResponse;
     }
     
-    private async Task<int> GetTotalHitsAsync(string query, string? language = null)
+    private async Task<int> GetTotalHitsAsync(string query, string? language = null, string? packageType = null)
     {
         // 简化实现，实际应该使用更高效的计数查询
-        var results = await _packageService.SearchPackagesAsync(query, language, 0, int.MaxValue);
+        var results = await _packageService.SearchPackagesAsync(query, language, 0, int.MaxValue, packageType);
         return results.Count;
     }
     
@@ -234,6 +241,7 @@ public class PackageSearchService : IPackageSearchService
             PackageId = package.PackageId,
             Version = package.Version,
             Language = package.Language,
+            PackageType = PackageTypes.Normalize(package.PackageType),
             Description = package.Description,
             Author = package.Author,
             Tags = package.PackageTags.Select(t => t.Tag).ToList(),
@@ -261,6 +269,7 @@ public class PackageSearchService : IPackageSearchService
             PackageId = package.PackageId,
             Version = package.Version,
             Language = package.Language,
+            PackageType = PackageTypes.Normalize(package.PackageType),
             Description = package.Description,
             Author = package.Author,
             License = package.License,
@@ -288,6 +297,9 @@ public class PackageSearchService : IPackageSearchService
             Checksum = package.Checksum,
             IsListed = package.IsListed,
             IsPrerelease = package.IsPrerelease,
+            IsSigned = package.IsSigned,
+            SignedBy = package.SignedBy,
+            SignedAt = package.SignedAt,
             Versions = new List<PackageVersionInfo>(),
             QualityScore = package.QualityScore != null ? new PackageQualityScore
             {

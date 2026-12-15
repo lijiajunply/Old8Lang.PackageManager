@@ -11,15 +11,16 @@ namespace Old8Lang.PackageManager.Server.Services;
 /// </summary>
 public interface IPackageManagementService
 {
-    Task<PackageEntity?> GetPackageAsync(string packageId, string version, string? language = null);
+    Task<PackageEntity?> GetPackageAsync(string packageId, string version, string? language = null, string? packageType = null);
     Task<Stream?> GetPackageStreamAsync(string packageId, string version);
-    Task<List<PackageEntity>> GetAllVersionsAsync(string packageId);
-    Task<List<PackageEntity>> SearchPackagesAsync(string searchTerm, string? language = null, int skip = 0, int take = 20);
-    Task<List<PackageEntity>> GetPopularPackagesAsync(string? language = null, int take = 10);
+    Task<Stream?> GetPackageSignatureStreamAsync(string packageId, string version);
+    Task<List<PackageEntity>> GetAllVersionsAsync(string packageId, string? packageType = null);
+    Task<List<PackageEntity>> SearchPackagesAsync(string searchTerm, string? language = null, int skip = 0, int take = 20, string? packageType = null);
+    Task<List<PackageEntity>> GetPopularPackagesAsync(string? language = null, int take = 10, string? packageType = null);
     Task<PackageEntity> UploadPackageAsync(PackageUploadRequest request, Stream packageStream);
     Task<bool> DeletePackageAsync(string packageId, string version);
     Task<bool> IncrementDownloadCountAsync(string packageId, string version);
-    Task<bool> PackageExistsAsync(string packageId, string version, string? language = null);
+    Task<bool> PackageExistsAsync(string packageId, string version, string? language = null, string? packageType = null);
 }
 
 /// <summary>
@@ -34,7 +35,7 @@ public class PackageManagementService(
     IPythonPackageParser pythonParser)
     : IPackageManagementService
 {
-    public async Task<PackageEntity?> GetPackageAsync(string packageId, string version, string? language = null)
+    public async Task<PackageEntity?> GetPackageAsync(string packageId, string version, string? language = null, string? packageType = null)
     {
         var query = dbContext.Packages
             .Include(p => p.PackageTags)
@@ -48,6 +49,12 @@ public class PackageManagementService(
         {
             query = query.Where(p => p.Language == language);
         }
+
+        if (!string.IsNullOrWhiteSpace(packageType))
+        {
+            var normalizedType = PackageTypes.Normalize(packageType);
+            query = query.Where(p => p.PackageType == normalizedType);
+        }
         
         return await query.FirstOrDefaultAsync();
     }
@@ -56,18 +63,43 @@ public class PackageManagementService(
     {
         return await storageService.GetPackageAsync(packageId, version);
     }
-    
-    public async Task<List<PackageEntity>> GetAllVersionsAsync(string packageId)
+
+    public async Task<Stream?> GetPackageSignatureStreamAsync(string packageId, string version)
     {
-        return await dbContext.Packages
+        var packagePath = await storageService.GetPackagePathAsync(packageId, version);
+        if (string.IsNullOrEmpty(packagePath))
+        {
+            return null;
+        }
+
+        var signaturePath = packagePath + ".sig";
+        if (!File.Exists(signaturePath))
+        {
+            return null;
+        }
+
+        return new FileStream(signaturePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+    
+    public async Task<List<PackageEntity>> GetAllVersionsAsync(string packageId, string? packageType = null)
+    {
+        var query = dbContext.Packages
             .Include(p => p.PackageTags)
             .Include(p => p.PackageDependencies)
-            .Where(p => p.PackageId == packageId)
+            .Where(p => p.PackageId == packageId);
+
+        if (!string.IsNullOrWhiteSpace(packageType))
+        {
+            var normalizedType = PackageTypes.Normalize(packageType);
+            query = query.Where(p => p.PackageType == normalizedType);
+        }
+
+        return await query
             .OrderByDescending(p => p.PublishedAt)
             .ToListAsync();
     }
     
-    public async Task<List<PackageEntity>> SearchPackagesAsync(string searchTerm, string? language = null, int skip = 0, int take = 20)
+    public async Task<List<PackageEntity>> SearchPackagesAsync(string searchTerm, string? language = null, int skip = 0, int take = 20, string? packageType = null)
     {
         var query = dbContext.Packages
             .Include(p => p.PackageTags)
@@ -81,6 +113,12 @@ public class PackageManagementService(
         if (!string.IsNullOrEmpty(language))
         {
             query = query.Where(p => p.Language == language.ToLowerInvariant());
+        }
+
+        if (!string.IsNullOrWhiteSpace(packageType))
+        {
+            var normalizedType = PackageTypes.Normalize(packageType);
+            query = query.Where(p => p.PackageType == normalizedType);
         }
         
         if (!string.IsNullOrWhiteSpace(searchTerm))
@@ -100,7 +138,7 @@ public class PackageManagementService(
             .ToListAsync();
     }
     
-    public async Task<List<PackageEntity>> GetPopularPackagesAsync(string? language = null, int take = 10)
+    public async Task<List<PackageEntity>> GetPopularPackagesAsync(string? language = null, int take = 10, string? packageType = null)
     {
         var query = dbContext.Packages
             .Include(p => p.PackageTags)
@@ -113,6 +151,12 @@ public class PackageManagementService(
         if (!string.IsNullOrEmpty(language))
         {
             query = query.Where(p => p.Language == language.ToLowerInvariant());
+        }
+
+        if (!string.IsNullOrWhiteSpace(packageType))
+        {
+            var normalizedType = PackageTypes.Normalize(packageType);
+            query = query.Where(p => p.PackageType == normalizedType);
         }
         
         return await query
@@ -129,6 +173,23 @@ public class PackageManagementService(
         if (packageInfo == null)
         {
             throw new InvalidOperationException("无法解析包信息");
+        }
+
+        // 校验显式声明的 PackageType 与归档真实类型一致，防止类型混淆
+        var actualPackageType = PackageTypes.Normalize(packageInfo.PackageType);
+        if (!string.IsNullOrWhiteSpace(request.PackageType))
+        {
+            if (!PackageTypes.IsValid(request.PackageType))
+            {
+                throw new InvalidOperationException($"不支持的包类型 '{request.PackageType}'，仅支持 library 或 template");
+            }
+
+            var requestedType = PackageTypes.Normalize(request.PackageType);
+            if (!string.Equals(requestedType, actualPackageType, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"声明的包类型 '{requestedType}' 与归档实际类型 '{actualPackageType}' 不一致");
+            }
         }
 
         // 检查包是否已存在
@@ -172,6 +233,7 @@ public class PackageManagementService(
             PackageId = packageInfo.Id,
             Version = packageInfo.Version,
             Language = request.Language.ToLowerInvariant(),
+            PackageType = actualPackageType,
             Description = string.IsNullOrWhiteSpace(request.Description) ? packageInfo.Description : request.Description,
             Author = string.IsNullOrWhiteSpace(request.Author) ? packageInfo.Author : request.Author,
             License = request.License,
@@ -183,7 +245,7 @@ public class PackageManagementService(
             DownloadCount = 0,
             IsListed = true,
             IsPrerelease = request.IsPrerelease || IsPrereleaseVersion(packageInfo.Version),
-            IsSigned = signatureVerificationResult.IsValid,
+            IsSigned = request.SignatureFile is { Length: > 0 } && signatureVerificationResult.IsValid,
             SignedBy = signatureVerificationResult.Signature?.Signer.Name ?? signatureVerificationResult.Signature?.Signer.Email,
             SignedAt = signatureVerificationResult.Signature?.Timestamp
         };
@@ -304,7 +366,7 @@ public class PackageManagementService(
         return true;
     }
     
-    public async Task<bool> PackageExistsAsync(string packageId, string version, string? language = null)
+    public async Task<bool> PackageExistsAsync(string packageId, string version, string? language = null, string? packageType = null)
     {
         var query = dbContext.Packages
             .Where(p => p.PackageId == packageId && p.Version == version);
@@ -312,6 +374,12 @@ public class PackageManagementService(
         if (!string.IsNullOrEmpty(language))
         {
             query = query.Where(p => p.Language == language);
+        }
+
+        if (!string.IsNullOrWhiteSpace(packageType))
+        {
+            var normalizedType = PackageTypes.Normalize(packageType);
+            query = query.Where(p => p.PackageType == normalizedType);
         }
         
         return await query.AnyAsync();

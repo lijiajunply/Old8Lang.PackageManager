@@ -244,6 +244,13 @@ namespace Old8Lang.PackageManager.Server.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("PackageType")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("library");
+
                     b.Property<string>("ProjectUrl")
                         .IsRequired()
                         .HasMaxLength(500)
@@ -280,6 +287,8 @@ namespace Old8Lang.PackageManager.Server.Migrations
                     b.HasIndex("Language");
 
                     b.HasIndex("PackageId");
+
+                    b.HasIndex("PackageType");
 
                     b.HasIndex("PublishedAt");
 

@@ -34,6 +34,11 @@ public class PackageArchiveService : IPackageArchiveService
     public string FallbackMetadataFileName { get; set; } = "package.json";
 
     /// <summary>
+    /// 模板包清单文件名（纯模板包不含 o8package.json）
+    /// </summary>
+    public string TemplateManifestFileName { get; set; } = "o8templates.json";
+
+    /// <summary>
     /// 包扩展名
     /// </summary>
     public string PackageExtension { get; set; } = ".o8pkg";
@@ -161,7 +166,7 @@ public class PackageArchiveService : IPackageArchiveService
     }
 
     /// <summary>
-    /// 验证包文件夹结构是否有效
+    /// 验证包文件夹结构是否有效（支持普通库包 o8package.json/package.json 与纯模板包 o8templates.json）
     /// </summary>
     public async Task<(bool IsValid, string Message)> ValidatePackageStructureAsync(string sourcePath)
     {
@@ -170,16 +175,30 @@ public class PackageArchiveService : IPackageArchiveService
             return (false, "Source directory does not exist");
         }
 
-        var metadataPath = ResolveMetadataFilePath(sourcePath);
+        var hasLibraryManifest = ResolveLibraryMetadataFilePath(sourcePath) != null;
+        var templateManifestPath = Path.Combine(sourcePath, TemplateManifestFileName);
+        var hasTemplateManifest = File.Exists(templateManifestPath);
+
+        if (hasLibraryManifest && hasTemplateManifest)
+        {
+            return (false,
+                $"Package directory cannot contain both '{PackageMetadataFileName}'/'{FallbackMetadataFileName}' and '{TemplateManifestFileName}'");
+        }
+
+        var metadataPath = hasTemplateManifest
+            ? templateManifestPath
+            : ResolveLibraryMetadataFilePath(sourcePath);
         if (metadataPath == null)
         {
-            return (false, $"Missing required file: {PackageMetadataFileName}");
+            return (false, $"Missing required file: {PackageMetadataFileName} (or {TemplateManifestFileName} for template packages)");
         }
 
         try
         {
             var json = await File.ReadAllTextAsync(metadataPath);
-            var package = ParsePackageMetadata(json);
+            var package = hasTemplateManifest
+                ? ParseTemplatePackageMetadata(json)
+                : ParsePackageMetadata(json);
 
             if (package == null)
             {
@@ -188,12 +207,23 @@ public class PackageArchiveService : IPackageArchiveService
 
             if (string.IsNullOrWhiteSpace(package.Id))
             {
-                return (false, $"Package Id (or projectName) is required in {Path.GetFileName(metadataPath)}");
+                return (false, hasTemplateManifest
+                    ? $"Template packageId is required in {TemplateManifestFileName}"
+                    : $"Package Id (or projectName) is required in {Path.GetFileName(metadataPath)}");
             }
 
             if (string.IsNullOrWhiteSpace(package.Version))
             {
                 return (false, $"Package Version is required in {Path.GetFileName(metadataPath)}");
+            }
+
+            if (hasTemplateManifest)
+            {
+                var (templatesValid, templatesMessage) = ValidateTemplateManifestStructure(json);
+                if (!templatesValid)
+                {
+                    return (false, templatesMessage);
+                }
             }
 
             return (true, "Package structure is valid");
@@ -209,11 +239,22 @@ public class PackageArchiveService : IPackageArchiveService
     }
 
     /// <summary>
-    /// 从包文件夹中读取包元数据
+    /// 从包文件夹中读取包元数据（支持普通库包与纯模板包）
     /// </summary>
     public async Task<Package?> ReadPackageMetadataAsync(string sourcePath)
     {
-        var metadataPath = ResolveMetadataFilePath(sourcePath);
+        var hasLibraryManifest = ResolveLibraryMetadataFilePath(sourcePath) != null;
+        var templateManifestPath = Path.Combine(sourcePath, TemplateManifestFileName);
+        var hasTemplateManifest = File.Exists(templateManifestPath);
+
+        if (hasLibraryManifest && hasTemplateManifest)
+        {
+            return null;
+        }
+
+        var metadataPath = hasTemplateManifest
+            ? templateManifestPath
+            : ResolveLibraryMetadataFilePath(sourcePath);
         if (metadataPath == null)
         {
             return null;
@@ -222,7 +263,9 @@ public class PackageArchiveService : IPackageArchiveService
         try
         {
             var json = await File.ReadAllTextAsync(metadataPath);
-            return ParsePackageMetadata(json);
+            return hasTemplateManifest
+                ? ParseTemplatePackageMetadata(json)
+                : ParsePackageMetadata(json);
         }
         catch
         {
@@ -231,7 +274,7 @@ public class PackageArchiveService : IPackageArchiveService
     }
 
     /// <summary>
-    /// 从 .o8pkg 压缩包流中读取包元数据（兼容 o8package.json 与 package.json）
+    /// 从 .o8pkg 压缩包流中读取包元数据（支持 o8package.json/package.json 与纯模板包 o8templates.json）
     /// </summary>
     public async Task<Package?> ReadPackageMetadataFromArchiveAsync(Stream archiveStream,
         CancellationToken cancellationToken = default)
@@ -246,7 +289,27 @@ public class PackageArchiveService : IPackageArchiveService
         try
         {
             using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: true);
-            var entry = FindMetadataEntry(archive, PackageMetadataFileName)
+            var rootTemplateEntry = FindRootMetadataEntry(archive, TemplateManifestFileName);
+            var rootLibraryEntry = FindRootMetadataEntry(archive, PackageMetadataFileName)
+                                   ?? FindRootMetadataEntry(archive, FallbackMetadataFileName);
+
+            // 同时包含根级普通包清单和根级模板包清单，拒绝以防止类型混淆
+            if (rootTemplateEntry != null && rootLibraryEntry != null)
+            {
+                return null;
+            }
+
+            if (rootTemplateEntry != null)
+            {
+                await using var templateStream = rootTemplateEntry.Open();
+                using var templateReader = new StreamReader(templateStream);
+                var templateJson = await templateReader.ReadToEndAsync(cancellationToken);
+                var (templatesValid, _) = ValidateTemplateManifestStructure(templateJson);
+                return templatesValid ? ParseTemplatePackageMetadata(templateJson) : null;
+            }
+
+            var entry = rootLibraryEntry
+                        ?? FindMetadataEntry(archive, PackageMetadataFileName)
                         ?? FindMetadataEntry(archive, FallbackMetadataFileName);
 
             if (entry == null)
@@ -274,6 +337,67 @@ public class PackageArchiveService : IPackageArchiveService
                 archiveStream.Position = initialPosition;
             }
         }
+    }
+
+    /// <summary>
+    /// 解析纯模板包清单（o8templates.json）为 Package 元数据
+    /// </summary>
+    public static Package? ParseTemplatePackageMetadata(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var packageId = GetStringProperty(root, "packageId") ?? string.Empty;
+        var version = GetStringProperty(root, "version") ?? string.Empty;
+        var author = GetStringProperty(root, "author") ?? string.Empty;
+        var description = GetStringProperty(root, "description") ?? string.Empty;
+
+        return new Package
+        {
+            Id = packageId,
+            Version = version,
+            PackageType = PackageTypes.Template,
+            Author = author,
+            Description = description,
+            Tags = ["template"],
+            Dependencies = []
+        };
+    }
+
+    private static (bool IsValid, string Message) ValidateTemplateManifestStructure(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return (false, "Template manifest root must be a JSON object");
+        }
+
+        if (!TryGetPropertyIgnoreCase(root, "templates", out var templatesEl) ||
+            templatesEl.ValueKind != JsonValueKind.Array ||
+            templatesEl.GetArrayLength() == 0)
+        {
+            return (false, "Template manifest must declare a non-empty 'templates' array");
+        }
+
+        foreach (var item in templatesEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+            {
+                return (false, "Each entry in 'templates' must be a non-empty relative path string");
+            }
+        }
+
+        return (true, "Valid");
     }
 
     /// <summary>
@@ -423,7 +547,7 @@ public class PackageArchiveService : IPackageArchiveService
         return dependencies;
     }
 
-    private string? ResolveMetadataFilePath(string sourcePath)
+    private string? ResolveLibraryMetadataFilePath(string sourcePath)
     {
         var primary = Path.Combine(sourcePath, PackageMetadataFileName);
         if (File.Exists(primary))
@@ -443,12 +567,17 @@ public class PackageArchiveService : IPackageArchiveService
         return null;
     }
 
+    private static ZipArchiveEntry? FindRootMetadataEntry(ZipArchive archive, string fileName)
+    {
+        return archive.Entries.FirstOrDefault(e =>
+            e.FullName.Equals(fileName, StringComparison.OrdinalIgnoreCase) ||
+            e.FullName.Equals($"./{fileName}", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static ZipArchiveEntry? FindMetadataEntry(ZipArchive archive, string fileName)
     {
         // 优先匹配根目录下的元数据文件
-        var rootMatch = archive.Entries.FirstOrDefault(e =>
-            e.FullName.Equals(fileName, StringComparison.OrdinalIgnoreCase) ||
-            e.FullName.Equals($"./{fileName}", StringComparison.OrdinalIgnoreCase));
+        var rootMatch = FindRootMetadataEntry(archive, fileName);
 
         if (rootMatch != null)
         {

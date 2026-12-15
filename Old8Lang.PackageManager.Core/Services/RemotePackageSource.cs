@@ -97,7 +97,11 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
         }
         else
         {
-            _httpClient = new HttpClient
+            var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = false
+            };
+            _httpClient = new HttpClient(handler)
             {
                 Timeout = TimeSpan.FromSeconds(timeout)
             };
@@ -112,7 +116,7 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
 
         if (!_httpClient.DefaultRequestHeaders.UserAgent.Any())
         {
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Old8Lang.PackageManager/1.2.0");
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Old8Lang.PackageManager/1.3.0");
         }
 
         _jsonOptions = new JsonSerializerOptions
@@ -144,7 +148,16 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
     /// <summary>
     /// 搜索包
     /// </summary>
-    public async Task<IEnumerable<Package>> SearchPackagesAsync(string searchTerm, bool includePrerelease = false)
+    public Task<IEnumerable<Package>> SearchPackagesAsync(string searchTerm, bool includePrerelease = false) =>
+        SearchPackagesAsync(searchTerm, includePrerelease, packageType: null);
+
+    /// <summary>
+    /// 搜索包（支持按包类型筛选）
+    /// </summary>
+    public async Task<IEnumerable<Package>> SearchPackagesAsync(
+        string searchTerm,
+        bool includePrerelease,
+        string? packageType)
     {
         _logger.SearchingPackages(Name, searchTerm);
 
@@ -156,8 +169,13 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
                 url += $"&language={Uri.EscapeDataString(_language)}";
             }
 
+            if (!string.IsNullOrWhiteSpace(packageType))
+            {
+                url += $"&packageType={Uri.EscapeDataString(PackageTypes.Normalize(packageType))}";
+            }
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
-                await _httpClient.GetAsync(url, ct));
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseContentRead, ct));
 
             if (!response.IsSuccessStatusCode)
             {
@@ -217,27 +235,52 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
     /// <summary>
     /// 获取包的可用版本
     /// </summary>
-    public async Task<IEnumerable<string>> GetPackageVersionsAsync(string packageId, bool includePrerelease = false)
+    public Task<IEnumerable<string>> GetPackageVersionsAsync(string packageId, bool includePrerelease = false) =>
+        GetPackageVersionsAsync(packageId, includePrerelease, packageType: null);
+
+    /// <summary>
+    /// 获取包的可用版本（支持按包类型筛选）
+    /// </summary>
+    public async Task<IEnumerable<string>> GetPackageVersionsAsync(
+        string packageId,
+        bool includePrerelease,
+        string? packageType)
     {
         _logger.LogInformation("Fetching versions for package '{PackageId}' from source '{SourceName}'",
             packageId, Name);
 
         try
         {
-            var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}";
+            var queryParts = new List<string>();
             if (!string.IsNullOrEmpty(_language))
             {
-                url += $"?language={Uri.EscapeDataString(_language)}";
+                queryParts.Add($"language={Uri.EscapeDataString(_language)}");
             }
 
+            if (!string.IsNullOrWhiteSpace(packageType))
+            {
+                queryParts.Add($"packageType={Uri.EscapeDataString(PackageTypes.Normalize(packageType))}");
+            }
+
+            var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}" +
+                      (queryParts.Count > 0 ? "?" + string.Join("&", queryParts) : string.Empty);
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
-                await _httpClient.GetAsync(url, ct));
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseContentRead, ct));
 
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 _logger.LogWarning("Package '{PackageId}' not found in source '{SourceName}'",
                     packageId, Name);
                 return [];
+            }
+
+            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                var authStatus = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Authentication failed (HTTP {authStatus}) while querying package '{packageId}' from source '{Name}'",
+                    authStatus, Name, _baseUrl);
             }
 
             if (!response.IsSuccessStatusCode)
@@ -252,6 +295,14 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
 
             var jsonContent = await response.Content.ReadAsStringAsync();
             var packageResponse = JsonSerializer.Deserialize<PackageDetailResponse>(jsonContent, _jsonOptions);
+
+            if (packageResponse != null &&
+                !string.IsNullOrWhiteSpace(packageType) &&
+                !string.Equals(PackageTypes.Normalize(packageResponse.PackageType), PackageTypes.Normalize(packageType),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return [];
+            }
 
             if (packageResponse?.Versions == null || packageResponse.Versions.Count == 0)
             {
@@ -268,12 +319,19 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
 
             var versions = packageResponse.Versions
                 .Where(v => includePrerelease || !v.IsPrerelease)
+                .Where(v => string.IsNullOrWhiteSpace(packageType) ||
+                            string.Equals(PackageTypes.Normalize(v.PackageType), PackageTypes.Normalize(packageType),
+                                StringComparison.OrdinalIgnoreCase))
                 .Select(v => v.Version)
                 .ToList();
 
             _logger.LogInformation("Found {Count} versions for package '{PackageId}' in source '{SourceName}'",
                 versions.Count, packageId, Name);
             return versions;
+        }
+        catch (PackageManagerException)
+        {
+            throw;
         }
         catch (HttpRequestException ex)
         {
@@ -318,7 +376,7 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
         {
             var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}/{Uri.EscapeDataString(version)}/download";
             var response = await _downloadPipeline.ExecuteAsync(async ct =>
-                await _httpClient.GetAsync(url, ct));
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseHeadersRead, ct));
 
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
@@ -378,9 +436,207 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
     }
 
     /// <summary>
+    /// 只下载原始归档字节到指定隔离文件（不解包），同时计算 SHA-256 摘要并阻止跨源重定向与超限下载
+    /// </summary>
+    public async Task<PackageDownloadResult> DownloadPackageToFileAsync(
+        string packageId,
+        string version,
+        string destinationFilePath,
+        long maxBytes = 50L * 1024 * 1024,
+        CancellationToken cancellationToken = default)
+    {
+        _logger.DownloadingPackage(Name, packageId, version);
+
+        try
+        {
+            var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}/{Uri.EscapeDataString(version)}/download";
+            using var response = await _downloadPipeline.ExecuteAsync(async ct =>
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseHeadersRead, ct),
+                cancellationToken);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                throw new PackageNotFoundException(packageId, version);
+            }
+
+            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                var authStatus = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Authentication failed (HTTP {authStatus}) while downloading package '{packageId}@{version}' from source '{Name}'",
+                    authStatus, Name, _baseUrl);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var statusCode = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Failed to download package '{packageId}' version '{version}' from source '{Name}'. Status: {response.StatusCode}",
+                    statusCode, Name, _baseUrl);
+            }
+
+            if (response.Content.Headers.ContentLength is long declaredLength && declaredLength > maxBytes)
+            {
+                throw new PackageSourceException(
+                    $"Package archive '{packageId}@{version}' size ({declaredLength} bytes) exceeds download limit ({maxBytes} bytes).",
+                    Name, _baseUrl);
+            }
+
+            var destDir = Path.GetDirectoryName(destinationFilePath);
+            if (!string.IsNullOrEmpty(destDir))
+            {
+                Directory.CreateDirectory(destDir);
+            }
+
+            long totalWritten = 0;
+            using var sha256 = System.Security.Cryptography.IncrementalHash.CreateHash(
+                System.Security.Cryptography.HashAlgorithmName.SHA256);
+
+            await using (var remoteStream = await response.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var fileStream = new FileStream(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[81920];
+                int bytesRead;
+                while ((bytesRead = await remoteStream.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    totalWritten += bytesRead;
+                    if (totalWritten > maxBytes)
+                    {
+                        throw new PackageSourceException(
+                            $"Package archive '{packageId}@{version}' exceeded download limit ({maxBytes} bytes).",
+                            Name, _baseUrl);
+                    }
+
+                    sha256.AppendData(buffer.AsSpan(0, bytesRead));
+                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+                }
+            }
+
+            var hashBytes = sha256.GetHashAndReset();
+            var headerPackageType = response.Headers.TryGetValues("X-Package-Type", out var ptValues)
+                ? ptValues.FirstOrDefault()
+                : null;
+            var headerChecksum = response.Headers.TryGetValues("X-Package-Checksum", out var csValues)
+                ? csValues.FirstOrDefault()
+                : null;
+
+            return new PackageDownloadResult
+            {
+                FilePath = destinationFilePath,
+                Size = totalWritten,
+                Sha256Hex = Convert.ToHexString(hashBytes).ToLowerInvariant(),
+                Sha256Base64 = Convert.ToBase64String(hashBytes),
+                HeaderPackageType = headerPackageType,
+                HeaderChecksum = headerChecksum
+            };
+        }
+        catch (PackageManagerException)
+        {
+            TryDeletePartialFile(destinationFilePath);
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            TryDeletePartialFile(destinationFilePath);
+            _logger.NetworkError(Name, ex);
+            throw new PackageSourceNetworkException(
+                $"Network error occurred while downloading package '{packageId}' version '{version}' from source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            TryDeletePartialFile(destinationFilePath);
+            throw new PackageSourceNetworkException(
+                $"Download request timed out for package '{packageId}' version '{version}' in source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+        catch (Exception ex) when (ex is not PackageManagerException)
+        {
+            TryDeletePartialFile(destinationFilePath);
+            throw new PackageSourceException(
+                $"Failed to download package '{packageId}' version '{version}' from source '{Name}': {ex.Message}",
+                ex, Name, _baseUrl);
+        }
+    }
+
+    /// <summary>
+    /// 在解包前获取指定包的原始签名文件（GET /v3/package/{id}/{version}/signature）；未签名返回 null
+    /// </summary>
+    public async Task<PackageSignature?> GetPackageSignatureAsync(
+        string packageId,
+        string version,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var url = $"{_baseUrl}/v3/package/{Uri.EscapeDataString(packageId)}/{Uri.EscapeDataString(version)}/signature";
+            using var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseContentRead, ct),
+                cancellationToken);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return null;
+            }
+
+            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                var authStatus = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Authentication failed (HTTP {authStatus}) while fetching signature for '{packageId}@{version}' from source '{Name}'",
+                    authStatus, Name, _baseUrl);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var statusCode = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Failed to fetch signature for '{packageId}@{version}' from source '{Name}'. Status: {response.StatusCode}",
+                    statusCode, Name, _baseUrl);
+            }
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<PackageSignature>(json, _jsonOptions);
+        }
+        catch (PackageManagerException)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.NetworkError(Name, ex);
+            throw new PackageSourceNetworkException(
+                $"Network error occurred while fetching signature for '{packageId}@{version}' from source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PackageSourceNetworkException(
+                $"Signature request timed out for '{packageId}@{version}' in source '{Name}'",
+                ex, null, Name, _baseUrl);
+        }
+        catch (JsonException ex)
+        {
+            throw new PackageParseException(
+                $"Failed to parse signature response for '{packageId}@{version}' from source '{Name}'", ex);
+        }
+    }
+
+    /// <summary>
     /// 获取包元数据
     /// </summary>
-    public async Task<Package?> GetPackageMetadataAsync(string packageId, string version)
+    public Task<Package?> GetPackageMetadataAsync(string packageId, string version) =>
+        GetPackageMetadataAsync(packageId, version, packageType: null);
+
+    /// <summary>
+    /// 获取包元数据（支持按包类型筛选）
+    /// </summary>
+    public async Task<Package?> GetPackageMetadataAsync(string packageId, string version, string? packageType)
     {
         _logger.LogDebug("Fetching metadata for package '{PackageId}' version '{Version}' from source '{SourceName}'",
             packageId, version, Name);
@@ -393,14 +649,27 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
                 url += $"&language={Uri.EscapeDataString(_language)}";
             }
 
+            if (!string.IsNullOrWhiteSpace(packageType))
+            {
+                url += $"&packageType={Uri.EscapeDataString(PackageTypes.Normalize(packageType))}";
+            }
+
             var response = await _httpRetryPipeline.ExecuteAsync(async ct =>
-                await _httpClient.GetAsync(url, ct));
+                await GetWithSameOriginGuardAsync(url, HttpCompletionOption.ResponseContentRead, ct));
 
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 _logger.LogDebug("Package '{PackageId}' version '{Version}' not found in source '{SourceName}'",
                     packageId, version, Name);
                 return null;
+            }
+
+            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                var authStatus = (int)response.StatusCode;
+                throw new PackageSourceNetworkException(
+                    $"Authentication failed (HTTP {authStatus}) while fetching metadata for '{packageId}@{version}' from source '{Name}'",
+                    authStatus, Name, _baseUrl);
             }
 
             if (!response.IsSuccessStatusCode)
@@ -426,6 +695,10 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
             _logger.LogDebug("Successfully fetched metadata for package '{PackageId}' version '{Version}' from source '{SourceName}'",
                 packageId, version, Name);
             return ToPackage(packageResponse);
+        }
+        catch (PackageManagerException)
+        {
+            throw;
         }
         catch (HttpRequestException ex)
         {
@@ -489,6 +762,9 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
 
             formData.Add(new StringContent(options.Language ?? _language ?? "old8lang"), "Language");
 
+            if (!string.IsNullOrWhiteSpace(options.PackageType))
+                formData.Add(new StringContent(PackageTypes.Normalize(options.PackageType)), "PackageType");
+
             if (!string.IsNullOrWhiteSpace(options.Author))
                 formData.Add(new StringContent(options.Author), "Author");
 
@@ -535,6 +811,7 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
                 StatusCode = (int)response.StatusCode,
                 PackageId = detail?.PackageId ?? string.Empty,
                 Version = detail?.Version ?? string.Empty,
+                PackageType = PackageTypes.Normalize(detail?.PackageType ?? options.PackageType),
                 Checksum = detail?.Checksum ?? string.Empty,
                 Message = detail != null
                     ? $"Published {detail.PackageId}@{detail.Version} successfully."
@@ -635,6 +912,83 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
 
     #region 私有方法
 
+    private async Task<HttpResponseMessage> GetWithSameOriginGuardAsync(
+        string url,
+        HttpCompletionOption completionOption,
+        CancellationToken cancellationToken)
+    {
+        const int maxRedirects = 3;
+        var currentUri = new Uri(url, UriKind.Absolute);
+        var baseUri = new Uri(_baseUrl, UriKind.Absolute);
+
+        for (int hop = 0; hop <= maxRedirects; hop++)
+        {
+            var response = await _httpClient.GetAsync(currentUri, completionOption, cancellationToken);
+
+            // 若外部注入的 HttpClient 自动跟随了重定向，仍核验最终请求 URI 是否同源
+            var finalUri = response.RequestMessage?.RequestUri;
+            if (finalUri != null && !IsSameOrigin(baseUri, finalUri))
+            {
+                response.Dispose();
+                throw new PackageSourceNetworkException(
+                    $"Refused cross-origin redirect from '{baseUri.GetLeftPart(UriPartial.Authority)}' to '{finalUri.GetLeftPart(UriPartial.Authority)}'.",
+                    (int)response.StatusCode, Name, _baseUrl);
+            }
+
+            if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location != null)
+            {
+                var nextUri = response.Headers.Location.IsAbsoluteUri
+                    ? response.Headers.Location
+                    : new Uri(currentUri, response.Headers.Location);
+                var statusCode = (int)response.StatusCode;
+                response.Dispose();
+
+                if (!IsSameOrigin(baseUri, nextUri))
+                {
+                    throw new PackageSourceNetworkException(
+                        $"Refused cross-origin redirect from '{baseUri.GetLeftPart(UriPartial.Authority)}' to '{nextUri.GetLeftPart(UriPartial.Authority)}'.",
+                        statusCode, Name, _baseUrl);
+                }
+
+                if (hop == maxRedirects)
+                {
+                    throw new PackageSourceNetworkException(
+                        $"Too many redirects while requesting '{url}' from source '{Name}'.",
+                        statusCode, Name, _baseUrl);
+                }
+
+                currentUri = nextUri;
+                continue;
+            }
+
+            return response;
+        }
+
+        throw new PackageSourceNetworkException($"Redirect limit exceeded for '{url}'.", null, Name, _baseUrl);
+    }
+
+    private static bool IsSameOrigin(Uri expectedBase, Uri target)
+    {
+        return string.Equals(expectedBase.Scheme, target.Scheme, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(expectedBase.Host, target.Host, StringComparison.OrdinalIgnoreCase) &&
+               expectedBase.Port == target.Port;
+    }
+
+    private static void TryDeletePartialFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // ignore cleanup error
+        }
+    }
+
     private static string? ExtractErrorMessage(string body)
     {
         if (string.IsNullOrWhiteSpace(body))
@@ -671,6 +1025,7 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
         {
             Id = result.PackageId,
             Version = result.Version,
+            PackageType = PackageTypes.Normalize(result.PackageType),
             Description = result.Description,
             Author = result.Author,
             Tags = result.Tags,
@@ -690,12 +1045,16 @@ public class RemotePackageSource : IPackageSource, IRemotePackagePublisher, IDis
         {
             Id = response.PackageId,
             Version = response.Version,
+            PackageType = PackageTypes.Normalize(response.PackageType),
             Description = response.Description,
             Author = response.Author,
             Tags = response.Tags,
             PublishedAt = response.PublishedAt,
             Size = response.Size,
             Checksum = response.Checksum,
+            IsSigned = response.IsSigned,
+            SignedBy = response.SignedBy,
+            SignedAt = response.SignedAt,
             FilePath = string.Empty,
             Dependencies = response.Dependencies.Select(d => new PackageDependency
             {
@@ -731,6 +1090,11 @@ public class PackageSearchResult
     /// 包语言
     /// </summary>
     public string Language { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 包类型（library 或 template）
+    /// </summary>
+    public string PackageType { get; set; } = PackageTypes.Library;
 
     /// <summary>
     /// 包描述
@@ -800,6 +1164,11 @@ public class PackageDetailResponse
     /// 包语言
     /// </summary>
     public string Language { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 包类型（library 或 template）
+    /// </summary>
+    public string PackageType { get; set; } = PackageTypes.Library;
 
     /// <summary>
     /// 包描述
@@ -877,6 +1246,21 @@ public class PackageDetailResponse
     public bool IsPrerelease { get; set; }
 
     /// <summary>
+    /// 是否已签名
+    /// </summary>
+    public bool IsSigned { get; set; }
+
+    /// <summary>
+    /// 签名者标识
+    /// </summary>
+    public string? SignedBy { get; set; }
+
+    /// <summary>
+    /// 签名时间
+    /// </summary>
+    public DateTimeOffset? SignedAt { get; set; }
+
+    /// <summary>
     /// 包版本信息
     /// </summary>
     public List<PackageVersionInfo> Versions { get; set; } = [];
@@ -892,6 +1276,11 @@ public class PackageVersionInfo
     /// 包版本
     /// </summary>
     public string Version { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 包类型（library 或 template）
+    /// </summary>
+    public string PackageType { get; set; } = PackageTypes.Library;
 
     /// <summary>
     /// 包发布时间
@@ -954,6 +1343,42 @@ public class ExternalDependencyInfo
     /// 是否为开发依赖
     /// </summary>
     public bool IsDevDependency { get; set; }
+}
+
+/// <summary>
+/// 隔离下载原始包归档的结果（不自动解包）
+/// </summary>
+public sealed record PackageDownloadResult
+{
+    /// <summary>
+    /// 下载保存的本地文件路径
+    /// </summary>
+    public required string FilePath { get; init; }
+
+    /// <summary>
+    /// 实际下载字节数
+    /// </summary>
+    public required long Size { get; init; }
+
+    /// <summary>
+    /// 下载内容的 SHA-256 十六进制小写摘要
+    /// </summary>
+    public required string Sha256Hex { get; init; }
+
+    /// <summary>
+    /// 下载内容的 SHA-256 Base64 摘要
+    /// </summary>
+    public required string Sha256Base64 { get; init; }
+
+    /// <summary>
+    /// 服务端响应头声明的包类型（X-Package-Type，可选）
+    /// </summary>
+    public string? HeaderPackageType { get; init; }
+
+    /// <summary>
+    /// 服务端响应头声明的校验和（X-Package-Checksum，可选）
+    /// </summary>
+    public string? HeaderChecksum { get; init; }
 }
 
 #endregion

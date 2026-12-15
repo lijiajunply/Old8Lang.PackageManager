@@ -75,6 +75,15 @@ public class DefaultPackageInstaller : IPackageInstaller
                         continue;
                     }
 
+                    if (string.Equals(PackageTypes.Normalize(package.PackageType), PackageTypes.Template,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.Success = false;
+                        result.Message =
+                            $"Package '{packageId}@{version}' is a project template package (packageType=template) and cannot be installed as a project dependency. Use 'old8lang new install {packageId}@{version}' instead.";
+                        return result;
+                    }
+
                     await using var packageStream = await source.DownloadPackageAsync(packageId, version);
 
                     // 先下载到临时 .o8pkg 文件，避免半下载/半解压污染安装目录
@@ -82,6 +91,21 @@ public class DefaultPackageInstaller : IPackageInstaller
                     await using (var tempFileStream = File.Create(tempArchivePath))
                     {
                         await packageStream.CopyToAsync(tempFileStream);
+                    }
+
+                    // 解包前复核归档内真实类型，防止模板包混入普通依赖恢复流程
+                    await using (var inspectStream = File.OpenRead(tempArchivePath))
+                    {
+                        var archiveMetadata = await _archiveService.ReadPackageMetadataFromArchiveAsync(inspectStream);
+                        if (archiveMetadata != null &&
+                            string.Equals(PackageTypes.Normalize(archiveMetadata.PackageType), PackageTypes.Template,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.Success = false;
+                            result.Message =
+                                $"Package '{packageId}@{version}' archive contains a template manifest (o8templates.json) and cannot be installed as a project dependency. Use 'old8lang new install {packageId}@{version}' instead.";
+                            return result;
+                        }
                     }
 
                     // 解压包内容到 {installPath}/{packageId}@{version}

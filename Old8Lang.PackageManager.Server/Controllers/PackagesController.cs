@@ -38,11 +38,12 @@ public class PackagesController(
         [FromQuery] string? language = null,
         [FromQuery] int skip = 0,
         [FromQuery] int take = 20,
-        [FromQuery] bool prerelease = false)
+        [FromQuery] bool prerelease = false,
+        [FromQuery] string? packageType = null)
     {
         try
         {
-            var result = await searchService.SearchAsync(q, language, skip, take);
+            var result = await searchService.SearchAsync(q, language, skip, take, packageType);
             return Ok(result);
         }
         catch (Exception ex)
@@ -57,14 +58,16 @@ public class PackagesController(
     /// </summary>
     /// <param name="language">语言筛选 (old8lang, python)</param>
     /// <param name="take">获取数量</param>
+    /// <param name="packageType">包类型筛选 (library, template)</param>
     [HttpGet("popular")]
     public async Task<ActionResult<PackageSearchResponse>> GetPopularPackages(
         [FromQuery] string? language = null,
-        [FromQuery] int take = 20)
+        [FromQuery] int take = 20,
+        [FromQuery] string? packageType = null)
     {
         try
         {
-            var result = await searchService.GetPopularAsync(language, take);
+            var result = await searchService.GetPopularAsync(language, take, packageType);
             return Ok(result);
         }
         catch (Exception ex)
@@ -80,17 +83,23 @@ public class PackagesController(
     /// <param name="id">包 ID</param>
     /// <param name="version">包版本（可选）</param>
     /// <param name="language">语言（可选）</param>
+    /// <param name="packageType">包类型（可选：library 或 template）</param>
     [HttpGet("package/{id}")]
     public async Task<ActionResult<PackageDetailResponse>> GetPackageDetails(
         [FromRoute] string id,
         [FromQuery] string? version = null,
-        [FromQuery] string? language = null)
+        [FromQuery] string? language = null,
+        [FromQuery] string? packageType = null)
     {
         try
         {
             PackageDetailResponse? result;
 
-            if (!string.IsNullOrEmpty(version))
+            if (!string.IsNullOrWhiteSpace(packageType))
+            {
+                result = await searchService.GetPackageDetailsByTypeAsync(id, version, language, packageType);
+            }
+            else if (!string.IsNullOrEmpty(version))
             {
                 result = await searchService.GetPackageDetailsAsync(id, version, language);
             }
@@ -166,6 +175,8 @@ public class PackagesController(
             {
                 PackageId = packageEntity.PackageId,
                 Version = packageEntity.Version,
+                Language = packageEntity.Language,
+                PackageType = PackageTypes.Normalize(packageEntity.PackageType),
                 Description = packageEntity.Description,
                 Author = packageEntity.Author,
                 License = packageEntity.License,
@@ -184,6 +195,9 @@ public class PackagesController(
                 Checksum = packageEntity.Checksum,
                 IsListed = packageEntity.IsListed,
                 IsPrerelease = packageEntity.IsPrerelease,
+                IsSigned = packageEntity.IsSigned,
+                SignedBy = packageEntity.SignedBy,
+                SignedAt = packageEntity.SignedAt,
                 Versions = new List<PackageVersionInfo>()
             };
 
@@ -274,12 +288,50 @@ public class PackagesController(
             // 增加下载计数
             await packageService.IncrementDownloadCountAsync(id, version);
 
+            Response.Headers["X-Package-Type"] = PackageTypes.Normalize(package.PackageType);
+            if (!string.IsNullOrEmpty(package.Checksum))
+            {
+                Response.Headers["X-Package-Checksum"] = package.Checksum;
+            }
+
             var fileName = $"{id}.{version}.o8pkg";
             return File(packageStream, "application/octet-stream", fileName);
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "下载包失败: {PackageId} {Version}", id, version);
+            return StatusCode(500, ApiResponse<object>.ErrorResult(localization.GetString("DownloadPackageFailed")));
+        }
+    }
+
+    /// <summary>
+    /// 下载包原始签名文件（.o8pkg.sig，供客户端在解包前校验签名与发布者信任）
+    /// </summary>
+    /// <param name="id">包 ID</param>
+    /// <param name="version">包版本</param>
+    [HttpGet("package/{id}/{version}/signature")]
+    public async Task<IActionResult> DownloadPackageSignature([FromRoute] string id, [FromRoute] string version)
+    {
+        try
+        {
+            var package = await packageService.GetPackageAsync(id, version);
+            if (package == null)
+            {
+                return NotFound(ApiResponse<object>.ErrorResult(localization.GetString("PackageNotFound"), "PACKAGE_NOT_FOUND"));
+            }
+
+            var signatureStream = await packageService.GetPackageSignatureStreamAsync(id, version);
+            if (signatureStream == null)
+            {
+                return NotFound(ApiResponse<object>.ErrorResult("Package signature not found", "SIGNATURE_NOT_FOUND"));
+            }
+
+            var fileName = $"{id}.{version}.o8pkg.sig";
+            return File(signatureStream, "application/json", fileName);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "下载包签名失败: {PackageId} {Version}", id, version);
             return StatusCode(500, ApiResponse<object>.ErrorResult(localization.GetString("DownloadPackageFailed")));
         }
     }
@@ -565,6 +617,13 @@ public class ServiceIndexController(ApiOptions apiOptions, ILocalizationService 
                     Id = $"{baseUrl}/v3/package/{{id}}/{{version}}/download",
                     Type = "PackageDownloadService",
                     Comment = localization.GetString("PackageDownloadService")
+                },
+
+                new ServiceResource
+                {
+                    Id = $"{baseUrl}/v3/package/{{id}}/{{version}}/signature",
+                    Type = "PackageSignatureService",
+                    Comment = "Package detached signature download service"
                 },
 
                 new ServiceResource

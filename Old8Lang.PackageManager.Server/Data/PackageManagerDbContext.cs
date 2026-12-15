@@ -37,9 +37,11 @@ public class PackageManagerDbContext(DbContextOptions<PackageManagerDbContext> o
             entity.Property(e => e.PackageId).IsRequired().HasMaxLength(200);
             entity.Property(e => e.Version).IsRequired().HasMaxLength(50);
             entity.Property(e => e.Language).IsRequired().HasMaxLength(20).HasDefaultValue("old8lang");
+            entity.Property(e => e.PackageType).IsRequired().HasMaxLength(32).HasDefaultValue("library");
             entity.HasIndex(e => new { e.PackageId, e.Version, e.Language }).IsUnique();
             entity.HasIndex(e => e.PackageId);
             entity.HasIndex(e => e.Language);
+            entity.HasIndex(e => e.PackageType);
             entity.HasIndex(e => e.PublishedAt);
             entity.HasIndex(e => e.DownloadCount);
         });

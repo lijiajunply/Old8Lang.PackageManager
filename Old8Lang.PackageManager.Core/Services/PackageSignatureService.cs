@@ -141,34 +141,7 @@ public class PackageSignatureService : IPackageSignatureService
 
         try
         {
-            // 计算包哈希
-            await using var stream = File.OpenRead(packagePath);
-            var packageHash = await SHA256.HashDataAsync(stream);
-            var packageHashBase64 = Convert.ToBase64String(packageHash);
-
-            // 验证哈希值
-            if (signature.PackageHash != packageHashBase64)
-            {
-                _logger.LogWarning("Package hash mismatch for '{PackagePath}'. Expected: '{Expected}', Actual: '{Actual}'",
-                    packagePath, signature.PackageHash, packageHashBase64);
-                return false;
-            }
-
-            // 从签名中提取公钥并验证
-            var publicKeyPem = signature.Signer.PublicKey;
-            using var cert = X509Certificate2.CreateFromPem(publicKeyPem);
-            using var rsa = cert.GetRSAPublicKey();
-
-            if (rsa == null)
-            {
-                _logger.LogWarning("Unable to extract RSA public key from signature for '{PackagePath}'", packagePath);
-                return false;
-            }
-
-            var signatureBytes = Convert.FromBase64String(signature.SignatureData);
-            var isValid = rsa.VerifyData(packageHash, signatureBytes, HashAlgorithmName.SHA256,
-                RSASignaturePadding.Pkcs1);
-
+            var (isValid, _, _) = await VerifyCryptographicSignatureCoreAsync(packagePath, signature);
             if (isValid)
             {
                 _logger.SignatureValid(packageId, signature.Version ?? "unknown", signature.Signer.Name ?? "Unknown");
@@ -196,6 +169,178 @@ public class PackageSignatureService : IPackageSignatureService
             _logger.LogError(ex, "Unexpected error while verifying signature for '{PackagePath}'", packagePath);
             return false;
         }
+    }
+
+    /// <summary>
+    /// 验证包签名并核验发布者信任（不以包自带证书本身作为信任依据）
+    /// </summary>
+    public async Task<SignatureVerificationResult> VerifySignatureWithTrustAsync(
+        string packagePath,
+        PackageSignature signature,
+        IReadOnlyCollection<string>? trustedThumbprints,
+        bool allowCertificateChainTrust = false)
+    {
+        if (!File.Exists(packagePath))
+        {
+            return SignatureVerificationResult.Failure($"包文件不存在: {packagePath}");
+        }
+
+        if (signature == null || signature.Signer == null)
+        {
+            return SignatureVerificationResult.Failure("签名信息缺失或格式无效。");
+        }
+
+        try
+        {
+            var (isCryptoValid, errorMessage, cert) = await VerifyCryptographicSignatureCoreAsync(packagePath, signature);
+            using (cert)
+            {
+                if (!isCryptoValid || cert == null)
+                {
+                    return SignatureVerificationResult.Failure(errorMessage ?? "包签名密码学验证失败。");
+                }
+
+                // 验证证书有效期（以真实 X509 证书为准，不轻信 JSON 中声明的时间）
+                var now = DateTimeOffset.UtcNow;
+                if (now < cert.NotBefore.ToUniversalTime())
+                {
+                    return SignatureVerificationResult.Failure("签名证书尚未生效。");
+                }
+
+                if (now > cert.NotAfter.ToUniversalTime())
+                {
+                    return SignatureVerificationResult.Failure("签名证书已过期。");
+                }
+
+                // 核验发布者信任：匹配预配的受信任指纹（SHA-256 或 SHA-1）或通过系统证书链
+                var actualSha1 = NormalizeThumbprint(cert.Thumbprint);
+                var actualSha256 = NormalizeThumbprint(cert.GetCertHashString(HashAlgorithmName.SHA256));
+
+                var isTrustedByPin = trustedThumbprints is { Count: > 0 } &&
+                                     trustedThumbprints
+                                         .Select(NormalizeThumbprint)
+                                         .Where(t => !string.IsNullOrEmpty(t))
+                                         .Any(t => string.Equals(t, actualSha256, StringComparison.OrdinalIgnoreCase) ||
+                                                   string.Equals(t, actualSha1, StringComparison.OrdinalIgnoreCase));
+
+                var isTrustedByChain = false;
+                if (!isTrustedByPin && allowCertificateChainTrust)
+                {
+                    using var chain = new X509Chain();
+                    chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                    chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+                    isTrustedByChain = chain.Build(cert);
+                }
+
+                if (!isTrustedByPin && !isTrustedByChain)
+                {
+                    return new SignatureVerificationResult
+                    {
+                        IsValid = false,
+                        IsTrusted = false,
+                        Signature = signature,
+                        Message = $"签名有效但发布者不受信任（证书 SHA256 指纹: {actualSha256}）。请将受信任发布者指纹配置到 ~/.old8lang/config.json 的 trustedTemplatePublishers 或环境变量 OLD8LANG_TRUSTED_TEMPLATE_PUBLISHERS。"
+                    };
+                }
+
+                return SignatureVerificationResult.Success(signature, isTrusted: true);
+            }
+        }
+        catch (CryptographicException ex)
+        {
+            return SignatureVerificationResult.Failure($"签名证书或加密数据无效: {ex.Message}");
+        }
+        catch (FormatException ex)
+        {
+            return SignatureVerificationResult.Failure($"签名数据编码格式无效: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            return SignatureVerificationResult.Failure($"验证包签名时发生错误: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 规范化证书指纹（去除空格、冒号、连字符并转为大写）
+    /// </summary>
+    public static string NormalizeThumbprint(string? thumbprint)
+    {
+        if (string.IsNullOrWhiteSpace(thumbprint))
+        {
+            return string.Empty;
+        }
+
+        return thumbprint
+            .Trim()
+            .Replace(":", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .Replace(" ", string.Empty, StringComparison.Ordinal)
+            .ToUpperInvariant();
+    }
+
+    private static async Task<(bool IsValid, string? Error, X509Certificate2? Certificate)> VerifyCryptographicSignatureCoreAsync(
+        string packagePath,
+        PackageSignature signature)
+    {
+        var hashAlgName = signature.HashAlgorithm?.ToUpperInvariant() switch
+        {
+            "SHA256" => HashAlgorithmName.SHA256,
+            "SHA512" => HashAlgorithmName.SHA512,
+            _ => default
+        };
+
+        if (hashAlgName == default)
+        {
+            return (false, $"不支持的签名哈希算法: '{signature.HashAlgorithm}'。", null);
+        }
+
+        // 计算包原始字节哈希
+        await using var stream = File.OpenRead(packagePath);
+        var packageHash = hashAlgName == HashAlgorithmName.SHA512
+            ? await SHA512.HashDataAsync(stream)
+            : await SHA256.HashDataAsync(stream);
+        var packageHashBase64 = Convert.ToBase64String(packageHash);
+
+        if (!string.Equals(signature.PackageHash, packageHashBase64, StringComparison.Ordinal))
+        {
+            return (false, "包内容哈希与签名记录不匹配，包文件可能已被篡改。", null);
+        }
+
+        if (string.IsNullOrWhiteSpace(signature.Signer?.PublicKey))
+        {
+            return (false, "签名缺少签名者公钥证书。", null);
+        }
+
+        var cert = X509Certificate2.CreateFromPem(signature.Signer.PublicKey);
+
+        // 防止签名 JSON 中的 CertificateThumbprint 字段与实际公钥证书不符
+        var declaredThumbprint = NormalizeThumbprint(signature.Signer.CertificateThumbprint);
+        var actualSha1 = NormalizeThumbprint(cert.Thumbprint);
+        var actualSha256 = NormalizeThumbprint(cert.GetCertHashString(HashAlgorithmName.SHA256));
+        if (!string.IsNullOrEmpty(declaredThumbprint) &&
+            !string.Equals(declaredThumbprint, actualSha1, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(declaredThumbprint, actualSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            cert.Dispose();
+            return (false, "签名声明的证书指纹与签名证书不匹配。", null);
+        }
+
+        using var rsa = cert.GetRSAPublicKey();
+        if (rsa == null)
+        {
+            cert.Dispose();
+            return (false, "无法从签名证书提取 RSA 公钥。", null);
+        }
+
+        var signatureBytes = Convert.FromBase64String(signature.SignatureData);
+        var isValid = rsa.VerifyData(packageHash, signatureBytes, hashAlgName, RSASignaturePadding.Pkcs1);
+        if (!isValid)
+        {
+            cert.Dispose();
+            return (false, "RSA 签名验证失败。", null);
+        }
+
+        return (true, null, cert);
     }
 
     /// <inheritdoc/>

@@ -18,6 +18,8 @@ public class PackageEntity
 
     [Required] [MaxLength(20)] public string Language { get; set; } = "old8lang";
 
+    [Required] [MaxLength(32)] public string PackageType { get; set; } = PackageTypes.Library;
+
     [MaxLength(1000)] public string Description { get; set; } = string.Empty;
 
     [MaxLength(200)] public string Author { get; set; } = string.Empty;
