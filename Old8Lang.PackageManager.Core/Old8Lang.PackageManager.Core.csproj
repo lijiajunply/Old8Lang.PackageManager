@@ -37,12 +37,12 @@
     <PackageTags>package-manager;dependency-resolver;version-control;old8lang;scripting;package-management;nuget;dependency-management;package-resolution;language-agnostic</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
-    <PackageReleaseNotes>v1.1.2
-- 完整的包解析功能
-- 依赖关系智能解析
-- 多包源管理
-- 语义化版本控制
-- 扩展性设计</PackageReleaseNotes>
+    <PackageReleaseNotes>v1.3.0
+- 支持模板包类型
+- 增强签名信任校验
+- 统一包安装目录布局
+- 增强 API 密钥认证
+- 中文本地化资源支持</PackageReleaseNotes>
 
     <!-- 包生成选项 -->
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
